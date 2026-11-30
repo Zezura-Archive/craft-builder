@@ -58,6 +58,7 @@
 
       nativeBuildInputs = with pkgs; [pkg-config makeWrapper];
       buildInputs = [pkgs.openssl];
+      nativeCheckInputs = [pkgs.git];
 
       # nixpkgs forces system AWS-LC and libgit2; build the vendored ones.
       preBuild = ''
