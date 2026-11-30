@@ -84,7 +84,7 @@ Each phase runs across all repos before the next starts. Within clone and sync, 
    - Fetch all remotes with pruning, then tags from `origin` (your fork's tags win).
    - Fast-forward the local default branch to `origin/<branch>`.
 3. **Build**, per synced app, one app at a time. An app's Linux and Windows builds run at the same time; the Windows output is printed after the Linux build finishes:
-   - Git dependencies are taken from your copy of the repo (its local clone, else its fork) instead of the URL in `Cargo.lock`. This uses a run-only `insteadOf` rewrite; `Cargo.toml` and `Cargo.lock` are untouched.
+   - Git dependencies are taken from your copy of the repo (its local clone, else its fork) instead of the URL in `Cargo.lock`. This uses a run-only `insteadOf` rewrite; `Cargo.toml` and `Cargo.lock` are untouched. Cargo's `Compiling` lines still show the upstream URL, since cargo names a git dependency by its `Cargo.toml` URL, not by where it was fetched from.
    - Any commit pinned by `Cargo.lock` that a clone lacks is fetched into it from your fork first. If that fails the repo isn't built.
    - A git dependency with no copy in your config's `libraries` (including non-GitHub ones) fails the build instead of being fetched from upstream. Add its fork to `libraries`.
    - Fonts: if `.github/workflows/release.yml` pins a [storytold/craft-fonts](https://github.com/storytold/craft-fonts) commit, it is checked out into `CRAFT_FONTS_CACHE` and builds get `CRAFT_FONTS_DIR` and `CRAFT_FONTS_REQUIRED=1`. craft-fonts comes from your synced `craft-fonts` clone; without one in `libraries`, or if the checkout fails, the repo isn't built instead of fetching from upstream.
