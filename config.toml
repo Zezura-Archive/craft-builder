@@ -1,0 +1,29 @@
+fork_owner = "Zezura-Archive"
+libraries = [
+  "craft-fonts",
+  "craft-libs",
+  "egui",
+  "indd-utils",
+  "winit",
+  "winprint.rs",
+]
+apps = [
+  "anicraft",
+  "cadcraft",
+  "deckcraft",
+  "designcraft",
+  "effectcraft",
+  "figcraft",
+  "filmcraft",
+  "gridcraft",
+  "lightcraft",
+  "materialcraft",
+  "pdfcraft",
+  "photocraft",
+  "soundcraft",
+  "texturecraft",
+  "vectorcraft",
+  "wordcraft",
+]
+clone_dir = "~/.local/cache/craft-apps/repos"
+build_dir = "~/.local/cache/craft-apps/build"
