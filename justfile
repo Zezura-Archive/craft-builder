@@ -7,15 +7,15 @@ default:
 
 # Clone, sync, build, release and clean up; extra options pass through (e.g. --only filmcraft -j 8)
 release *args:
-    nix run . -- --release "$@"
+    nix run . -- --config config.toml --release "$@"
 
 # Clone, sync and build the forks; no releases
 build-forks *args:
-    nix run . -- --build "$@"
+    nix run . -- --config config.toml --build "$@"
 
 # Clone and sync only
 sync *args:
-    nix run . -- --sync "$@"
+    nix run . -- --config config.toml --sync "$@"
 
 # Build the craft-builder package (nix build)
 build *args:
