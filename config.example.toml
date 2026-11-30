@@ -1,0 +1,15 @@
+# Example craft-builder config. Copy it to ~/.config/craft-builder/config.toml,
+# or pass it with --config. See docs/usage.md#config-file.
+
+# Org or user that owns the forks; only its repos are released.
+fork_owner = "Zezura-Archive"
+
+# Libraries are synced first and never built or released; apps use them as git dependencies.
+libraries = ["craft-libs", "craft-fonts", "egui"]
+
+# Apps are built and released.
+apps = ["filmcraft", "effectcraft"]
+
+# Where repos are cloned (created if missing) and where binaries go, in <name>/.
+clone_dir = "~/repos/craft-apps/"
+build_dir = "~/builds/craft-apps/"
