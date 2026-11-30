@@ -9,11 +9,11 @@ nix run . -- [options]
 Examples:
 
 ```bash
-nix run . --                                          # sync + build + release
+nix run . --                                          # clone + sync + build + release + cleanup
 ```
 
 ```bash
-nix run . -- --sync                                   # sync only
+nix run . -- --sync                                   # clone and sync only
 ```
 
 ```bash
@@ -21,7 +21,7 @@ nix run . -- --build --only filmcraft,effectcraft     # two repos, no release
 ```
 
 ```bash
-nix run . -- -j 8                                     # 8 parallel syncs
+nix run . -- -j 8                                     # 8 parallel clones and syncs
 ```
 
 ## Options
@@ -31,25 +31,25 @@ At most one of `--sync`, `--build`, `--release` and `--clean` may be given.
 | Option | Description |
 | --- | --- |
 | `-c`, `--config FILE` | Read this [config file](#config-file) instead of the default one. It must exist. |
-| `--sync` | Sync only (phase 1). |
-| `--build` | Sync, then build (phases 1-2). No releases. |
-| `--release` | Sync, build, then release (phases 1-3). The default. |
+| `--sync` | Clone and sync only (phases 1-2). |
+| `--build` | Clone, sync, then build (phases 1-3). No releases, no cleanup. |
+| `--release` | Clone, sync, build, release, then clean up (phases 1-5). The default. |
 | `--clean` | Delete `CARGO_TARGET_DIR` and `SCCACHE_DIR`, nothing else. Takes no other options. |
 | `-f`, `--force` | Hard-reset instead of fast-forward only, on GitHub and locally. Discards fork commits that upstream lacks. |
 | `--only REPO[,REPO...]` | Process only these apps. Repeatable and comma-separated. Matches a repo's name, `owner/name`, or a fork's upstream `owner/name`. A name that matches no app is an error. Libraries are always synced. |
-| `-j`, `--jobs N` | Sync up to `N` repos in parallel. Default `1`; must be a positive integer. Builds and releases stay serial. With `N > 1`, each repo's output is printed as one block when it finishes. |
+| `-j`, `--jobs N` | Clone and sync up to `N` repos in parallel. Default `1`; must be a positive integer. Builds and releases stay serial. With `N > 1`, each repo's output is printed as one block when it finishes. |
 | `-h`, `--help` / `-V`, `--version` | Show help or the version. |
 
 Unselected apps (`--only`) aren't synced, built or released, but their existing clones and forks still serve the selected repos' git dependencies and craft-fonts.
 
 ## Config file
 
-`$XDG_CONFIG_HOME/craft-builder/config.toml`, else `~/.config/craft-builder/config.toml`, or the file given with `--config`. It must list at least one app or library; every other key is optional:
+`$XDG_CONFIG_HOME/craft-builder/config.toml`, else `~/.config/craft-builder/config.toml`, or the file given with `--config`. [config.example.toml](../config.example.toml) is a starting point. It must list at least one app or library; every other key is optional:
 
 ```toml
 fork_owner = "Zezura-Archive"        # org that owns the forks; only its repos are released
 apps = ["filmcraft", "effectcraft"]  # built and released
-libraries = ["craft-libs", "egui"]   # synced first; never built or released
+libraries = ["craft-libs", "egui"]   # cloned and synced first; never built or released
 build_dir = "~/builds/craft-apps/"   # where binaries go, in <name>/
 clone_dir = "~/repos/craft-apps/"    # where repos are cloned; created if missing
 ```
@@ -76,13 +76,14 @@ The token variables are listed under [Token](#token).
 
 ## Phases
 
-Libraries are synced first, in a pass that finishes before the apps are synced. Libraries are not built or released, but apps use them for git dependencies. Sync finishes for all repos before builds start; each app's release overlaps the next app's build (see Release).
+Each phase runs across all repos before the next starts. Within clone and sync, libraries go first, in a pass that finishes before the apps. Libraries are not built or released, but apps use them for git dependencies. Each app's release overlaps the next app's build (see Release).
 
-1. **Sync**, per repo:
+1. **Clone**, per repo: clone into `clone_dir/<name>` if missing (forks also get an `upstream` remote). A repo that fails to clone isn't synced.
+2. **Sync**, per cloned repo:
    - For a fork, fast-forward its default branch on GitHub from its parent.
-   - Clone into `clone_dir/<name>` if missing (forks also get an `upstream` remote); otherwise fetch all remotes with pruning, then tags from `origin` (your fork's tags win).
+   - Fetch all remotes with pruning, then tags from `origin` (your fork's tags win).
    - Fast-forward the local default branch to `origin/<branch>`.
-2. **Build**, per synced app, one app at a time. An app's Linux and Windows builds run at the same time; the Windows output is printed after the Linux build finishes:
+3. **Build**, per synced app, one app at a time. An app's Linux and Windows builds run at the same time; the Windows output is printed after the Linux build finishes:
    - Git dependencies are taken from your copy of the repo (its local clone, else its fork) instead of the URL in `Cargo.lock`. This uses a run-only `insteadOf` rewrite; `Cargo.toml` and `Cargo.lock` are untouched.
    - Any commit pinned by `Cargo.lock` that a clone lacks is fetched into it from your fork first. If that fails the repo isn't built.
    - A git dependency with no copy in your config's `libraries` (including non-GitHub ones) fails the build instead of being fetched from upstream. Add its fork to `libraries`.
@@ -94,13 +95,14 @@ Libraries are synced first, in a pass that finishes before the apps are synced. 
    - macOS is not built. Windows icon and version resources are not embedded.
    - Apps with libraries but no such binary get their workspace libraries compiled for both targets and are not released.
    - Apps with neither are only synced.
-   - sccache hit/miss stats are printed at the end of the run.
-3. **Release**, per built app. Each app is released as soon as it's built, one release at a time, while the next app builds. Release output is printed between builds, never in the middle of one:
+   - sccache hit/miss stats are printed after the last build, before cleanup.
+4. **Release**, per built app. Each app is released as soon as it's built, one release at a time, while the next app builds. Release output is printed between builds, never in the middle of one:
    - Only repos owned by `fork_owner` and built for both targets are released.
    - The release tag is `v<version>-forked`, from the binary's version in `cargo metadata`, targeting the built commit.
    - An existing release for that tag is updated in place: its tag is moved to the built commit, and assets and notes are replaced. If the tag already points at the built commit, nothing is done.
+5. **Cleanup**, once, after every release has finished (only with `--release` or the default): same as `--clean` below. `clone_dir`, `build_dir` and `CRAFT_FONTS_CACHE` are kept. A failed cleanup is reported and sets the exit code to 1.
 
-Non-fork repos in the config are only cloned or fetched and fast-forwarded. A fork whose branch has diverged from upstream, an archived fork, or a local clone with diverged commits is reported as failed, not overwritten. Failures are listed at the end and the exit code is 1.
+Non-fork repos in the config are only cloned, fetched and fast-forwarded. A fork whose branch has diverged from upstream, an archived fork, or a local clone with diverged commits is reported as failed, not overwritten. Failures are listed at the end and the exit code is 1.
 
 `--clean` stops the sccache server (if installed), then removes `CARGO_TARGET_DIR` and `SCCACHE_DIR`. It refuses to remove `/` or `$HOME`. `clone_dir`, `build_dir` and `CRAFT_FONTS_CACHE` are kept.
 

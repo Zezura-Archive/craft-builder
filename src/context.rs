@@ -1,4 +1,4 @@
-//! Shared run context for the sync phase.
+//! Shared run context for the phases.
 
 use crate::config::Config;
 use octocrab::Octocrab;

@@ -1,4 +1,4 @@
-//! Phase 2: build one synced repo for Linux and Windows (spec §6).
+//! Phase 3: build one synced repo for Linux and Windows (spec §6).
 
 pub mod deps;
 pub mod fonts;
@@ -19,7 +19,7 @@ use target::{LINUX, WINDOWS};
 pub struct BuildOutcome {
     /// Failure entries to record, e.g. `owner/name (build: linux-x86_64)`.
     pub failures: Vec<String>,
-    /// Fully built binary repo, to be released in phase 3.
+    /// Fully built binary repo, to be released in phase 4.
     pub releasable: bool,
 }
 

@@ -7,7 +7,8 @@ use craft_builder::gitenv::GitEnv;
 use craft_builder::github::{self, access, release, repos};
 use craft_builder::repo::{self, RepoItem, RepoKind};
 use craft_builder::report::{self, Failures, Log};
-use craft_builder::{clean, sync, token, tools};
+use craft_builder::sync::Step;
+use craft_builder::{clean, token, tools};
 use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -72,8 +73,24 @@ async fn run() -> Result<ExitCode> {
     });
     let mut failures = Failures::new();
 
-    let mut synced = sync_phase(&ctx, &libraries, &mut failures).await;
-    synced.extend(sync_phase(&ctx, &apps, &mut failures).await);
+    let mut cloned = step_phase(&ctx, Step::Clone, &libraries, &mut failures).await;
+    cloned.extend(step_phase(&ctx, Step::Clone, &apps, &mut failures).await);
+    let mut synced = step_phase(
+        &ctx,
+        Step::Sync,
+        &of_kind(&cloned, RepoKind::Library),
+        &mut failures,
+    )
+    .await;
+    synced.extend(
+        step_phase(
+            &ctx,
+            Step::Sync,
+            &of_kind(&cloned, RepoKind::App),
+            &mut failures,
+        )
+        .await,
+    );
 
     let mut env = GitEnv::new(&ctx.cfg, &ctx.token);
     if ctx.cfg.build {
@@ -86,6 +103,11 @@ async fn run() -> Result<ExitCode> {
             &mut failures,
         )
         .await;
+        report::sccache_stats(&ctx.cfg);
+    }
+
+    if ctx.cfg.release && !clean::run(&ctx.cfg) {
+        failures.push("cleanup".into());
     }
 
     Ok(report::summary(&ctx.cfg, items.len(), &failures))
@@ -95,18 +117,24 @@ fn of_kind(items: &[RepoItem], kind: RepoKind) -> Vec<RepoItem> {
     items.iter().filter(|i| i.kind == kind).cloned().collect()
 }
 
-/// Phase 1: sync every repo (`-j` at a time); returns the synced ones in list order.
-async fn sync_phase(ctx: &Arc<Ctx>, items: &[RepoItem], failures: &mut Failures) -> Vec<RepoItem> {
+/// Phases 1 and 2: run `step` on every repo (`-j` at a time); returns the successes in list order.
+async fn step_phase(
+    ctx: &Arc<Ctx>,
+    step: Step,
+    items: &[RepoItem],
+    failures: &mut Failures,
+) -> Vec<RepoItem> {
     let mut results: Vec<Result<(), String>> = Vec::with_capacity(items.len());
     if ctx.cfg.jobs == 1 {
         for item in items {
             let mut log = Log::live();
             log.header(&item.repo);
-            results.push(sync::sync_repo(ctx, item, &mut log).await);
+            results.push(step.run(ctx, item, &mut log).await);
         }
     } else {
         println!(
-            "Syncing up to {} repos at a time; each repo's output appears when it finishes.",
+            "Running {} up to {} repos at a time; each repo's output appears when it finishes.",
+            step.name(),
             ctx.cfg.jobs
         );
         let permits = Arc::new(Semaphore::new(ctx.cfg.jobs));
@@ -120,7 +148,7 @@ async fn sync_phase(ctx: &Arc<Ctx>, items: &[RepoItem], failures: &mut Failures)
                     .expect("semaphore is never closed");
                 let mut log = Log::buffered();
                 log.header(&item.repo);
-                let result = sync::sync_repo(&ctx, &item, &mut log).await;
+                let result = step.run(&ctx, &item, &mut log).await;
                 report::print_block(&log.into_buffer());
                 (i, result)
             });
@@ -132,7 +160,7 @@ async fn sync_phase(ctx: &Arc<Ctx>, items: &[RepoItem], failures: &mut Failures)
             }
         }
         results.extend(slots.into_iter().zip(items).map(|(slot, item)| {
-            slot.unwrap_or_else(|| Err(format!("{} (sync: aborted)", item.repo)))
+            slot.unwrap_or_else(|| Err(format!("{} ({}: aborted)", item.repo, step.name())))
         }));
     }
 
@@ -149,7 +177,7 @@ async fn sync_phase(ctx: &Arc<Ctx>, items: &[RepoItem], failures: &mut Failures)
 /// Buffered output and success of one release, keyed by the repo's index in the synced list.
 type ReleaseDone = (usize, String, bool);
 
-/// Phase 2: git rewrites over all repos, then build each synced app serially.
+/// Phases 3 and 4: git rewrites over all repos, then build each synced app serially.
 /// With release enabled, each built app owned by `fork_owner` is released in the
 /// background (one release at a time) while the next app builds. Release output
 /// is printed between builds, never during one.

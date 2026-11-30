@@ -5,15 +5,15 @@ set positional-arguments
 default:
     @just --list
 
-# Sync, build and release; extra options pass through (e.g. --only filmcraft -j 8)
+# Clone, sync, build, release and clean up; extra options pass through (e.g. --only filmcraft -j 8)
 release *args:
     nix run . -- --release "$@"
 
-# Sync, then build the forks; no releases
+# Clone, sync and build the forks; no releases
 build-forks *args:
     nix run . -- --build "$@"
 
-# Sync only
+# Clone and sync only
 sync *args:
     nix run . -- --sync "$@"
 

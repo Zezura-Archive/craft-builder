@@ -89,6 +89,20 @@ pub fn print_block(block: &str) {
     let _ = io::stdout().lock().write_all(block.as_bytes());
 }
 
+/// Print sccache's hit/miss stats when it is the compiler wrapper.
+pub fn sccache_stats(cfg: &Config) {
+    if Path::new(&cfg.rustc_wrapper)
+        .file_name()
+        .is_some_and(|n| n == "sccache")
+    {
+        println!();
+        let _ = io::stdout().flush();
+        let _ = Command::new(&cfg.rustc_wrapper)
+            .arg("--show-stats")
+            .status();
+    }
+}
+
 /// Print the final summary and return the exit code (1 if any failure).
 pub fn summary(cfg: &Config, processed: usize, failures: &Failures) -> ExitCode {
     println!();
@@ -101,16 +115,6 @@ pub fn summary(cfg: &Config, processed: usize, failures: &Failures) -> ExitCode 
             "Binaries in {} (macOS skipped: no cross toolchain from Linux)",
             cfg.build_dir.display()
         );
-        if Path::new(&cfg.rustc_wrapper)
-            .file_name()
-            .is_some_and(|n| n == "sccache")
-        {
-            println!();
-            let _ = io::stdout().flush();
-            let _ = Command::new(&cfg.rustc_wrapper)
-                .arg("--show-stats")
-                .status();
-        }
     }
     if failures.is_empty() {
         return ExitCode::SUCCESS;
