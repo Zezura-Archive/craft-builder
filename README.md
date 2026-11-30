@@ -41,3 +41,5 @@ nix develop -c cargo build
 ```bash
 nix develop -c cargo test
 ```
+
+The justfile wraps these as `just compile`, `just test` and `just fmt`.

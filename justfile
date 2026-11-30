@@ -17,6 +17,18 @@ build *args:
 sync *args:
     nix run . -- --sync "$@"
 
+# Build craft-builder itself (cargo build)
+compile *args:
+    cargo build "$@"
+
+# Run craft-builder's tests
+test *args:
+    cargo test "$@"
+
+# Format the Rust sources
+fmt:
+    cargo fmt
+
 # Delete CARGO_TARGET_DIR and SCCACHE_DIR
 [confirm]
 clean:
