@@ -10,6 +10,8 @@ craft-builder itself runs only on Linux (`x86_64-linux`).
 nix build
 ```
 
+Or `just build`.
+
 ## Install
 
 Run it without installing:
@@ -26,7 +28,7 @@ or install the built package from `./result/bin/craft-builder`. Both wrap the bi
 nix run . -- [options]
 ```
 
-Or use the justfile (`just` is in the dev shell; `just --list` shows the recipes): `just sync`, `just build`, `just release` and `just clean`. Extra options pass through, for example `just build --only filmcraft`.
+Or use the justfile (`just` is in the dev shell; `just --list` shows the recipes): `just sync`, `just build-forks`, `just release` and `just clean`. Extra options pass through, for example `just build-forks --only filmcraft`.
 
 It needs a GitHub token (`GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth login`). Options, the config file, environment variables, phases and access requirements are in [docs/usage.md](docs/usage.md).
 

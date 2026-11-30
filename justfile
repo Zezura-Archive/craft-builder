@@ -9,13 +9,17 @@ default:
 release *args:
     nix run . -- --release "$@"
 
-# Sync, then build; no releases
-build *args:
+# Sync, then build the forks; no releases
+build-forks *args:
     nix run . -- --build "$@"
 
 # Sync only
 sync *args:
     nix run . -- --sync "$@"
+
+# Build the craft-builder package (nix build)
+build *args:
+    nix build "$@"
 
 # Build craft-builder itself (cargo build)
 compile *args:
