@@ -32,6 +32,8 @@ It needs a GitHub token (`GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth login`). Option
 
 ## Development
 
+With [direnv](https://direnv.net/) and nix-direnv, run `direnv allow` once to load the dev shell on `cd`. Otherwise wrap commands in `nix develop -c`:
+
 ```bash
 nix develop -c cargo build
 ```
