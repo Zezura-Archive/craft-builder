@@ -28,11 +28,11 @@
         "nixpkgs-stable": "nixpkgs-stable"
       },
       "locked": {
-        "lastModified": 1796141553,
-        "narHash": "sha256-DrXYIVw6Ym9ZQWT4jJYkB+jqc4tnWnWxWGSdVehBEKI=",
+        "lastModified": 1796147635,
+        "narHash": "sha256-7xA+35kpHxdAR6Qs/WOSPdX5rZUS+0+jDteaqg6G+po=",
         "owner": "evictedcucumber",
         "repo": "nixpkgs",
-        "rev": "5f22e91e92538bf386f60f548f4d63a2bb5cad77",
+        "rev": "32ec068a600c5bc66b94de39c4808972eb55e4ce",
         "type": "github"
       },
       "original": {
