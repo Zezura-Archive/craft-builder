@@ -1,14 +1,12 @@
-//! Environment for child processes (git, cargo), applied per `Command` (spec §2.5, §6.2).
+//! Environment for child processes (git, cargo), applied per `Command`.
 //!
-//! The process environment is never mutated. git2 ignores `GIT_CONFIG_*`; these
-//! entries are for child `git` and for cargo's CLI git fetches.
+//! The process environment is never mutated.
 
 use crate::config::Config;
 use crate::tools::find_in_path;
 use std::fmt;
 use std::process::Command;
 
-/// Env var carrying the token to the credential helper.
 pub const TOKEN_VAR: &str = "CRAFT_BUILDER_GH_TOKEN";
 
 const CREDENTIAL_HELPER: &str = r#"!f() { test "$1" = get && echo username=x-access-token && printf 'password=%s\n' "$CRAFT_BUILDER_GH_TOKEN"; }; f"#;
@@ -46,7 +44,7 @@ impl fmt::Debug for GitEnv {
 }
 
 impl GitEnv {
-    /// Base env: token, HTTPS rewrites, cargo target dir and wrapper; cargo uses `gh` if installed.
+    /// Base env for children; `token` reaches git through a credential helper.
     pub fn new(cfg: &Config, token: &str) -> Self {
         let inherited = std::env::var("GIT_CONFIG_COUNT")
             .ok()
@@ -85,7 +83,6 @@ impl GitEnv {
         self.config.push((key.into(), value.into()));
     }
 
-    /// Set (or replace) an environment variable for children.
     pub fn set(&mut self, key: &str, value: impl AsRef<str>) {
         let value = value.as_ref().to_owned();
         match self.vars.iter_mut().find(|(k, _)| k == key) {
@@ -94,7 +91,6 @@ impl GitEnv {
         }
     }
 
-    /// Our config entries, in order.
     pub fn config_entries(&self) -> &[(String, String)] {
         &self.config
     }

@@ -15,7 +15,7 @@ use git2::{
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Rewrite `git@github.com:x/y` and `ssh://git@github.com/x/y` to `https://github.com/x/y` (spec §2.5).
+/// Rewrite `git@github.com:x/y` and `ssh://git@github.com/x/y` to `https://github.com/x/y`.
 pub fn rewrite_url(url: &str) -> String {
     for prefix in ["git@github.com:", "ssh://git@github.com/"] {
         if let Some(rest) = url.strip_prefix(prefix) {
@@ -41,10 +41,7 @@ pub fn callbacks(token: &str) -> RemoteCallbacks<'_> {
     cb
 }
 
-/// `gh repo clone` equivalent: clone `https://github.com/{item.repo}.git` into `dest`.
-///
-/// For a fork, also add remote `upstream` = `https://github.com/{item.parent}.git`
-/// and fetch it (restricted to the parent's default branch). Spec §4 step 3.
+/// `gh repo clone` equivalent; forks also get an `upstream` remote.
 pub fn clone_repo(item: &RepoItem, dest: &Path, token: &str, _log: &mut Log) -> Result<()> {
     let url = format!("https://github.com/{}.git", item.repo);
     let mut fetch = FetchOptions::new();
@@ -68,12 +65,7 @@ pub fn clone_repo(item: &RepoItem, dest: &Path, token: &str, _log: &mut Log) -> 
     Ok(())
 }
 
-/// Bring local `branch` in `dest` up to date with `origin` (spec §4 `update_local`).
-///
-/// Fetch all remotes with prune; fetch tags from origin forced (`+refs/tags/*:refs/tags/*`, no prune).
-/// If HEAD is on `branch`: `force` hard-resets to `origin/<branch>`, else fast-forward
-/// only (error if diverged or blocked by local changes; no-op if up to date).
-/// Otherwise update `refs/heads/<branch>` from origin without checkout (ff-only unless `force`).
+/// Bring local `branch` up to date with `origin`: ff-only unless `force`; also fetches tags.
 pub fn update_local(
     dest: &Path,
     branch: &str,
@@ -102,7 +94,6 @@ pub fn update_local(
     Ok(())
 }
 
-/// `git fetch --all --prune`: each remote with its configured refspecs.
 fn fetch_all(repo: &Repository, token: &str) -> Result<()> {
     for name in repo.remotes()?.iter().flatten().flatten() {
         let remote = repo.find_remote(name)?;
@@ -124,7 +115,6 @@ fn fetch_all(repo: &Repository, token: &str) -> Result<()> {
     Ok(())
 }
 
-/// `git fetch --tags --force origin`: no pruning.
 fn fetch_tags(repo: &Repository, token: &str) -> Result<()> {
     let origin = repo.find_remote("origin")?;
     let url = origin.url().context("origin has no URL")?;
@@ -136,7 +126,6 @@ fn fetch_tags(repo: &Repository, token: &str) -> Result<()> {
         .context("failed to fetch tags from origin")
 }
 
-/// `git merge --ff-only`: move the checked-out branch and its worktree to `target`.
 fn fast_forward_checked_out(repo: &Repository, target: &Commit) -> Result<()> {
     let head = repo.head()?.peel_to_commit()?.id();
     if head == target.id() || repo.graph_descendant_of(head, target.id())? {
@@ -152,7 +141,6 @@ fn fast_forward_checked_out(repo: &Repository, target: &Commit) -> Result<()> {
     Ok(())
 }
 
-/// `git fetch origin [+]refs/heads/B:refs/heads/B` without a checkout.
 fn update_branch_ref(repo: &Repository, branch: &str, target: &Commit, force: bool) -> Result<()> {
     let name = format!("refs/heads/{branch}");
     if let Ok(existing) = repo.find_reference(&name) {
@@ -168,7 +156,6 @@ fn update_branch_ref(repo: &Repository, branch: &str, target: &Commit, force: bo
     Ok(())
 }
 
-/// Short name of HEAD, or `None` if detached.
 pub fn head_branch(dir: &Path) -> Result<Option<String>> {
     let repo = Repository::open(dir)?;
     if repo.head_detached()? {
@@ -177,14 +164,12 @@ pub fn head_branch(dir: &Path) -> Result<Option<String>> {
     Ok(Some(repo.head()?.shorthand()?.to_owned()))
 }
 
-/// Resolve a revision (`HEAD`, `origin/main`) to a full commit sha.
 pub fn rev_parse(dir: &Path, spec: &str) -> Result<String> {
     let repo = Repository::open(dir)?;
     let commit = repo.revparse_single(spec)?.peel_to_commit()?;
     Ok(commit.id().to_string())
 }
 
-/// Whether `dir` has the commit `sha` (`git cat-file -e sha^{commit}`).
 pub fn has_commit(dir: &Path, sha: &str) -> bool {
     let Ok(repo) = Repository::open(dir) else {
         return false;
@@ -192,21 +177,18 @@ pub fn has_commit(dir: &Path, sha: &str) -> bool {
     Oid::from_str(sha).is_ok_and(|oid| repo.find_commit(oid).is_ok())
 }
 
-/// Whether `path` is tracked in the index of `dir` (`git ls-files --error-unmatch`).
 pub fn is_tracked(dir: &Path, path: &str) -> Result<bool> {
     let index = Repository::open(dir)?.index()?;
     Ok(index.get_path(Path::new(path), 0).is_some())
 }
 
-/// Absolute git common dir of the repo at `dir` (`git rev-parse --git-common-dir`), `None` on error.
+/// Absolute git common dir of `dir`, `None` on error.
 pub fn git_common_dir(dir: &Path) -> Option<PathBuf> {
     let repo = Repository::open(dir).ok()?;
     repo.commondir().canonicalize().ok()
 }
 
-/// `git -C dir fetch --quiet origin <refs...>` with the git CLI (fetching raw shas needs it).
-///
-/// `refs` are shas, branches or tags; run through `env.apply`, output through `log`.
+/// `git fetch --quiet origin <refs...>` via the CLI, since git2 cannot fetch raw shas.
 pub fn fetch_cli(dir: &Path, refs: &[&str], env: &GitEnv, log: &mut Log) -> Result<()> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")

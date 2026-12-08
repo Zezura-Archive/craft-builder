@@ -1,4 +1,4 @@
-//! Config file, environment variables and defaults (spec §1, §2.2).
+//! Config file, environment variables and defaults.
 
 use crate::cli::{Mode, Options};
 use crate::repo::validate_name;
@@ -25,15 +25,11 @@ pub struct Config {
     pub rustc_wrapper: String,
     pub craft_fonts_cache: PathBuf,
     pub sccache_dir: PathBuf,
-    /// sccache's cache size limit, e.g. `30G`.
     pub sccache_cache_size: String,
-    /// Owner of the listed repos (`fork_owner` in the config file).
     pub fork_owner: String,
-    /// Bare repo names in `fork_owner`.
     pub apps: Vec<String>,
     /// Bare repo names in `fork_owner`; synced before apps, never built.
     pub libraries: Vec<String>,
-    /// The config file that was read, if any.
     pub config_path: Option<PathBuf>,
 }
 
@@ -48,7 +44,6 @@ pub struct FileConfig {
     pub apps: Vec<String>,
     #[serde(default)]
     pub libraries: Vec<String>,
-    /// Where this was read from; not a key.
     #[serde(skip)]
     pub path: Option<PathBuf>,
 }
@@ -88,7 +83,6 @@ impl FileConfig {
         })
     }
 
-    /// Names must be plain, and appear once across `apps` and `libraries`.
     fn validate_repos(&self) -> Result<()> {
         let mut seen = HashSet::new();
         for name in self.libraries.iter().chain(&self.apps) {
@@ -101,7 +95,6 @@ impl FileConfig {
     }
 }
 
-/// Replace a leading `~` with `home`.
 fn expand_tilde(path: &Path, home: &Path) -> PathBuf {
     match path.strip_prefix("~") {
         Ok(rest) => home.join(rest),
@@ -120,8 +113,7 @@ impl Config {
         Ok(Self::from_lookup(opts, &file, &home, get))
     }
 
-    /// Build from a config file and an env lookup (injectable for tests).
-    /// Precedence: command line, then config file, then default; settings without a config key come from the environment.
+    /// Precedence: command line, config file, default; settings without a config key come from the environment.
     pub fn from_lookup(
         opts: &Options,
         file: &FileConfig,
@@ -164,7 +156,6 @@ impl Config {
         }
     }
 
-    /// Fail unless the config lists at least one app or library.
     pub fn ensure_repos_listed(&self) -> Result<()> {
         if !self.apps.is_empty() || !self.libraries.is_empty() {
             return Ok(());
@@ -178,7 +169,7 @@ impl Config {
         );
     }
 
-    /// Create, canonicalise and check the writable directories (spec §2.2).
+    /// Create, canonicalise and check the writable directories.
     pub fn prepare_dirs(&mut self) -> Result<()> {
         self.dest_dir = writable_dir(&self.dest_dir, "destination directory")?;
         if self.build {

@@ -7,6 +7,5 @@ pub struct Ctx {
     pub cfg: Config,
     pub gh: Octocrab,
     pub token: String,
-    /// Login of the authenticated user.
     pub gh_user: String,
 }

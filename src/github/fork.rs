@@ -1,4 +1,4 @@
-//! Fork sync on GitHub (`gh repo sync` equivalent, spec §4).
+//! Fork sync on GitHub (`gh repo sync` equivalent).
 
 use crate::repo::RepoItem;
 use anyhow::{Context, Result, bail};
@@ -6,12 +6,9 @@ use octocrab::Octocrab;
 use regex::Regex;
 use serde_json::{Value, json};
 
-/// How a failed `merge-upstream` call is handled.
 #[derive(Debug, PartialEq, Eq)]
 enum MergeFailure {
-    /// The token cannot push workflow changes.
     MissingWorkflowScope,
-    /// Not fast-forwardable here: try updating the ref directly.
     UpdateRef,
     Other,
 }
@@ -29,7 +26,6 @@ fn classify_merge_failure(status: u16, message: &str) -> MergeFailure {
     }
 }
 
-/// Status code and message of a GitHub API error.
 fn api_error(err: &octocrab::Error) -> Option<(u16, &str)> {
     match err {
         octocrab::Error::GitHub { source, .. } => {
@@ -52,11 +48,7 @@ fn ref_update_error(message: &str, repo: &str, branch: &str) -> anyhow::Error {
     }
 }
 
-/// Update the fork's default branch from its parent on GitHub.
-///
-/// Mirrors `gh repo sync --branch B [--force]`: `POST /repos/{fork}/merge-upstream`
-/// `{"branch"}` first; on a 409/422 fall back to `PATCH
-/// /repos/{fork}/git/refs/heads/{branch}` `{"sha": <parent head>, "force"}`.
+/// Update the fork's default branch from its parent, like `gh repo sync --branch B [--force]`.
 /// Precondition: `item.is_fork` and a non-empty `item.branch`.
 pub async fn sync_fork(gh: &Octocrab, item: &RepoItem, force: bool) -> Result<()> {
     let (fork, parent, branch) = (&item.repo, &item.parent, &item.branch);

@@ -1,4 +1,4 @@
-//! Release a built app (spec §7).
+//! Release a built app.
 
 use crate::build::kind::read_metadata;
 use crate::context::Ctx;
@@ -15,7 +15,6 @@ use std::path::Path;
 const RELEASES_PER_PAGE: usize = 100;
 const MAX_RELEASES: usize = 1000;
 
-/// Release notes body (no trailing newline).
 fn release_notes(name: &str, version: &str, branch: &str, sha: &str) -> String {
     format!(
         "Automated build of `{name}` {version} from {branch}@{sha}.\n\n\
@@ -24,21 +23,16 @@ fn release_notes(name: &str, version: &str, branch: &str, sha: &str) -> String {
     )
 }
 
-/// The release with `tag_name == tag` in a listing.
 fn find_release<'a>(releases: &'a [Value], tag: &str) -> Option<&'a Value> {
     releases.iter().find(|r| r["tag_name"] == tag)
 }
 
-/// What a git ref or tag object points at.
 #[derive(Debug, PartialEq, Eq)]
 enum Target {
-    /// A commit sha: the final target.
     Commit(String),
-    /// An annotated tag object sha, still to be peeled.
     Tag(String),
 }
 
-/// Read `object.{type,sha}` of a `git/ref` or `git/tags` response.
 fn target_of(response: &Value) -> Result<Target> {
     let object = &response["object"];
     let sha = object["sha"].as_str().context("ref response has no sha")?;
@@ -52,7 +46,7 @@ fn is_not_found(err: &octocrab::Error) -> bool {
     matches!(err, octocrab::Error::GitHub { source, .. } if source.status_code.as_u16() == 404)
 }
 
-/// All releases of `repo` (up to 1000), as `GET /repos/{repo}/releases` objects.
+/// All releases of `repo`, up to 1000.
 async fn list_releases(gh: &Octocrab, repo: &str) -> Result<Vec<Value>> {
     let mut releases = Vec::new();
     for page in 1..=MAX_RELEASES / RELEASES_PER_PAGE {
@@ -101,7 +95,6 @@ async fn delete_asset(gh: &Octocrab, repo: &str, id: u64) -> Result<()> {
     Ok(())
 }
 
-/// Delete same-named assets of `release`, then upload `assets`.
 async fn upload_assets(
     gh: &Octocrab,
     item: &RepoItem,
@@ -128,17 +121,7 @@ async fn upload_assets(
     Ok(())
 }
 
-/// Publish `v<version>-forked` of a built app with its two assets.
-///
-/// Spec §7 `release_repo`, steps 1-11. `dir` is `item.dest(&ctx.cfg.dest_dir)`;
-/// assets are `cfg.build_dir/<name>/<name>-linux-x86_64` and
-/// `...-windows-x86_64.exe`. The version comes from
-/// `build::kind::read_metadata(dir, env, log)`. HEAD must equal
-/// `origin/<branch>`. Lists releases and the tag via the API (no `git
-/// ls-remote`), moves or creates the lightweight tag first, then updates the
-/// release in place or creates it (draft, upload assets, publish). Progress and
-/// the `Error: ...` diagnostics go to `log`; return `Err` on any failure (the
-/// caller prints the error and `WARNING: failed to release`).
+/// Publish `v<version>-forked` of a built app with its two assets. HEAD must equal `origin/<branch>`.
 pub async fn release_repo(ctx: &Ctx, env: &GitEnv, item: &RepoItem, log: &mut Log) -> Result<()> {
     let (repo, name, branch) = (&item.repo, item.name(), &item.branch);
     let dir = item.dest(&ctx.cfg.dest_dir);
@@ -241,7 +224,6 @@ pub async fn release_repo(ctx: &Ctx, env: &GitEnv, item: &RepoItem, log: &mut Lo
     Ok(())
 }
 
-/// Read one asset file from `dir`, paired with its file name.
 fn read_asset(dir: &Path, file: String) -> Result<(String, Bytes)> {
     let path = dir.join(&file);
     let data = std::fs::read(&path).with_context(|| format!("can't read {}", path.display()))?;

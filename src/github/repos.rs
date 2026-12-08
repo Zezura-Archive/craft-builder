@@ -1,4 +1,4 @@
-//! The configured apps and libraries, looked up via GraphQL (spec §3).
+//! The configured apps and libraries, looked up via GraphQL.
 
 use crate::config::Config;
 use crate::repo::{RepoItem, RepoKind, validate};
@@ -24,7 +24,6 @@ struct RepoData {
     repository: Option<RepoNode>,
 }
 
-/// A `Repository` node.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RepoNode {
@@ -54,7 +53,7 @@ fn branch_name(branch: Option<BranchRef>) -> String {
     branch.map(|b| b.name).unwrap_or_default()
 }
 
-/// Classify a node (spec §3.3); an unsafe name is an error.
+/// Classify a node; an unsafe name is an error.
 fn classify(node: RepoNode, kind: RepoKind) -> Result<RepoItem> {
     let is_fork = node.is_fork && node.parent.is_some();
     let (branch, parent) = match node.parent {
@@ -81,7 +80,6 @@ fn classify(node: RepoNode, kind: RepoKind) -> Result<RepoItem> {
     Ok(item)
 }
 
-/// Look up `org/name`; a missing or unreadable repo is an error naming it.
 async fn read_repo(gh: &Octocrab, org: &str, name: &str, kind: RepoKind) -> Result<RepoItem> {
     let data: RepoData = gh
         .graphql(&json!({

@@ -13,7 +13,6 @@ pub fn resolve() -> Result<String> {
         })
 }
 
-/// First non-empty of GH_TOKEN, GITHUB_TOKEN.
 pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     ["GH_TOKEN", "GITHUB_TOKEN"]
         .iter()

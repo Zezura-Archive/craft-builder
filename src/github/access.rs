@@ -1,4 +1,4 @@
-//! Token, org and fork permission checks (spec §2.4, §3.5).
+//! Token, org and fork permission checks.
 
 use crate::repo::RepoItem;
 use anyhow::{Result, bail};
@@ -8,8 +8,6 @@ use serde_json::Value;
 const REQUIRED_SCOPES: [&str; 3] = ["repo", "workflow", "read:org"];
 const REFRESH_HINT: &str = "  gh auth refresh -h github.com -s repo,workflow,read:org";
 
-/// Required scopes absent from an `x-oauth-scopes` header value.
-///
 /// `admin:org` and `write:org` also satisfy `read:org`.
 fn missing_scopes(header: &str) -> Vec<&'static str> {
     let granted: Vec<&str> = header.split([',', ' ']).filter(|s| !s.is_empty()).collect();
@@ -23,7 +21,6 @@ fn missing_scopes(header: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// Error text for an org membership request that failed with `membership`.
 fn org_access_error(org: &str, user: &str, membership: &str) -> String {
     let advice = if membership.contains("OAuth App access restrictions") {
         "Approve GitHub CLI for the org (Settings -> Third-party access -> OAuth app policy), or re-authorize gh and grant the org:".to_owned()
@@ -35,12 +32,7 @@ fn org_access_error(org: &str, user: &str, membership: &str) -> String {
     format!("can't access org '{org}' as {user}:\n  {membership}\n{advice}\n{REFRESH_HINT}")
 }
 
-/// Check the token and org membership; return the authenticated user's login.
-///
-/// Spec §2.4 steps 1-4, via `GET /user` (read the `x-oauth-scopes` header) and
-/// `GET /user/memberships/orgs/{fork_owner}`. The `Err` message is the spec's
-/// text without `Error: `, multi-line where the spec has several lines. The
-/// "no OAuth scopes" warning goes to stderr directly.
+/// Check the token's scopes and org membership; return the authenticated user's login.
 pub async fn check_access(gh: &Octocrab, fork_owner: &str) -> Result<String> {
     let user: Value = gh.get("/user", None::<&()>).await.ok().unwrap_or_default();
     let Some(login) = user["login"].as_str().filter(|l| !l.is_empty()) else {
@@ -99,9 +91,7 @@ pub async fn check_access(gh: &Octocrab, fork_owner: &str) -> Result<String> {
     Ok(login.to_owned())
 }
 
-/// Forks in `items` must be writable by `gh_user` (spec §3.5); forks only, even for `--sync`.
-///
-/// With `release`, warns on stderr about forks not owned by `fork_owner`.
+/// Forks in `items` must be writable by `gh_user`; non-forks are not checked. With `release`, warns about forks not owned by `fork_owner`.
 pub fn check_fork_write_access(
     items: &[RepoItem],
     gh_user: &str,
