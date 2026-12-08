@@ -1,6 +1,10 @@
 # craft-builder
 
-Syncs the apps and libraries listed in your config file (repos in a GitHub org), cross-builds them for Linux and Windows, and releases the binaries.
+Automates a fork-based release workflow for the repos listed in your config file.
+
+- Syncs your forks from their upstream repos.
+- Cross-builds Linux and Windows binaries.
+- Releases them on GitHub.
 
 craft-builder itself runs only on Linux (`x86_64-linux`).
 
@@ -24,13 +28,9 @@ or install the built package from `./result/bin/craft-builder`. Both wrap the bi
 
 ## Usage
 
-```bash
-nix run . -- [options]
-```
+Start from [config.example.toml](config.example.toml). Run `nix run . -- --help` for the options, or `just --list` for the recipes: they read the repo's `config.toml` and pass extra options through.
 
-Or use the justfile (`just` is in the dev shell; `just --list` shows the recipes): `just sync`, `just build-forks`, `just release` and `just clean`. The first three read [config.toml](config.toml) at the repo root. Extra options pass through, for example `just build-forks --only filmcraft`.
-
-It needs a GitHub token (`GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth login`). Options, the config file, environment variables, phases and access requirements are in [docs/usage.md](docs/usage.md).
+It needs a GitHub token (`GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth login`). The config file, environment variables, phases and access requirements are in [docs/usage.md](docs/usage.md).
 
 ## Development
 
@@ -38,10 +38,5 @@ With [direnv](https://direnv.net/) and nix-direnv, run `direnv allow` once to lo
 
 ```bash
 nix develop -c cargo build
-```
-
-```bash
 nix develop -c cargo test
 ```
-
-The justfile wraps these as `just compile`, `just test` and `just fmt`.
