@@ -17,11 +17,11 @@ build-forks *args:
 sync *args:
     nix run . -- --config config.toml --sync "$@"
 
-# Build the craft-builder package (nix build)
+# Build the Nix package
 build *args:
     nix build "$@"
 
-# Build craft-builder itself (cargo build)
+# Build with cargo
 compile *args:
     cargo build "$@"
 
