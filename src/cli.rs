@@ -1,4 +1,4 @@
-//! Command line parsing and validation (spec §1).
+//! Command line parsing and validation.
 
 use clap::{CommandFactory, Parser, error::ErrorKind};
 use std::path::PathBuf;
@@ -16,7 +16,7 @@ pub enum Mode {
 pub struct Options {
     pub mode: Mode,
     pub force: bool,
-    /// `--only` names: split on `,`, whitespace stripped, empties dropped.
+    /// Split on `,`, whitespace stripped, empties dropped.
     pub only: Vec<String>,
     pub jobs: usize,
     /// `--config` file; `None` means the default location.
@@ -36,28 +36,31 @@ impl Default for Options {
 }
 
 /// Sync every craft repo into `clone_dir`, build it for Linux and Windows, and release it.
+///
+/// Give at most one of --sync, --build, --release and --clean.
 #[derive(Parser, Debug)]
 #[command(name = "craft-builder", version)]
 struct Raw {
-    /// Only sync.
+    /// Clone and sync only.
     #[arg(long, overrides_with = "sync", conflicts_with_all = ["build", "release", "clean"])]
     sync: bool,
-    /// Sync, then build.
+    /// Clone, sync, build; no release, no cleanup.
     #[arg(long, overrides_with = "build", conflicts_with_all = ["sync", "release", "clean"])]
     build: bool,
-    /// Sync, build, then release (default).
+    /// Clone, sync, build, release, clean up (default).
     #[arg(long, overrides_with = "release", conflicts_with_all = ["sync", "build", "clean"])]
     release: bool,
-    /// Delete CARGO_TARGET_DIR and SCCACHE_DIR (build caches) only.
+    /// Delete CARGO_TARGET_DIR and SCCACHE_DIR, nothing else; takes no other options.
     #[arg(long, overrides_with = "clean", conflicts_with_all = ["sync", "build", "release"])]
     clean: bool,
-    /// Hard-reset (GitHub and local) instead of fast-forward only.
+    /// Hard-reset instead of fast-forward only, on GitHub and locally; discards fork commits upstream lacks.
     #[arg(short, long)]
     force: bool,
-    /// Only process these repos (name, owner/name, or a fork's upstream owner/name).
+    /// Only process these apps; repeatable and comma-separated. Matches name, owner/name, or a fork's
+    /// upstream owner/name; unmatched names are an error. Libraries are always synced.
     #[arg(long, value_name = "REPO[,REPO...]", allow_hyphen_values = true)]
     only: Vec<String>,
-    /// Sync up to N repos in parallel; builds stay serial.
+    /// Clone and sync up to N repos in parallel (positive integer); builds and releases stay serial.
     #[arg(
         short,
         long,
@@ -66,13 +69,14 @@ struct Raw {
         allow_hyphen_values = true
     )]
     jobs: String,
-    /// Config file (default: ~/.config/craft-builder/config.toml).
+    /// Config file; must exist. Default: $XDG_CONFIG_HOME/craft-builder/config.toml, else
+    /// ~/.config/craft-builder/config.toml.
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
 }
 
 impl Options {
-    /// Parse `std::env::args`, exiting like the script: help 0, errors 1.
+    /// Parse `std::env::args`, exit 0 for help, 1 for errors.
     pub fn parse() -> Self {
         match Self::try_parse_from(std::env::args_os()) {
             Ok(opts) => opts,
@@ -129,7 +133,7 @@ impl Options {
     }
 }
 
-/// `^[1-9][0-9]*$`
+/// Positive integer without leading zeros.
 fn parse_jobs(s: &str) -> Option<usize> {
     let valid =
         s.starts_with(|c: char| ('1'..='9').contains(&c)) && s.bytes().all(|b| b.is_ascii_digit());
