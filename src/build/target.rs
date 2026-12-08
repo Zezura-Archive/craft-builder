@@ -1,4 +1,4 @@
-//! One cargo build for one target (spec §6.8).
+//! One cargo build for one target.
 
 use super::kind::BuildKind;
 use crate::config::Config;
@@ -17,7 +17,6 @@ pub struct Target {
     pub triple: &'static str,
     /// Subdirectory of `CARGO_TARGET_DIR` for this platform's builds.
     pub target_dir: &'static str,
-    /// Binary suffix, `""` or `.exe`.
     pub suffix: &'static str,
     /// Cargo subcommand and target, before `--release`.
     pub cargo_args: &'static [&'static str],
@@ -46,18 +45,7 @@ pub const WINDOWS: Target = Target {
     extra_env: &[],
 };
 
-/// Build `dir` for `target`; copy the binary to `build_dir/<name>/` for `Bin` repos.
-///
-/// Spec §6.8. Runs in `dir`: `cargo <target.cargo_args> --release [--locked] <selection>`
-/// with `env.apply_cargo` plus `target.extra_env`, and `CARGO_TARGET_DIR` set to
-/// `<cargo_target_dir>/<target_dir>` so platforms can build at once. Selection:
-/// `-p NAME --bin NAME` for `Bin`, else `--lib` plus `--workspace` unless the root
-/// `Cargo.toml` has a line starting `default-members`. `--locked` iff
-/// `git::is_tracked(dir, "Cargo.lock")`. Prints `Building {name} for {label}...`. Lib kinds
-/// then print `Built {name}'s libraries for {label}.` and return. Bin:
-/// `<cargo_target_dir>/<target_dir>/<triple>/release/<name><suffix>` must
-/// exist (`build succeeded but {out} is missing.`), is copied to
-/// `<build_dir>/<name>/<name>-<label><suffix>`, then print `Built: <path>`.
+/// Builds `dir` for `target`; for `Bin` repos copies the binary to `build_dir/<name>/<name>-<label><suffix>`.
 pub fn build_target(
     cfg: &Config,
     env: &GitEnv,
@@ -108,7 +96,6 @@ pub fn build_target(
     Ok(())
 }
 
-/// Cargo arguments: the target's subcommand, `--release`, `--locked` if asked, the selection.
 fn cargo_args(
     target: &Target,
     kind: BuildKind,

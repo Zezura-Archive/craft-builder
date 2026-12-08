@@ -1,4 +1,4 @@
-//! Phases 1 and 2: clone and sync one repo (spec §4).
+//! Phases 1 and 2: clone and sync one repo.
 
 use crate::context::Ctx;
 use crate::git;
@@ -7,7 +7,6 @@ use crate::repo::RepoItem;
 use crate::report::Log;
 use tokio::task::block_in_place;
 
-/// Which per-repo step a phase runs.
 #[derive(Clone, Copy)]
 pub enum Step {
     Clone,
@@ -23,7 +22,6 @@ impl Step {
         }
     }
 
-    /// Runs this step for one repo.
     pub async fn run(self, ctx: &Ctx, item: &RepoItem, log: &mut Log) -> Result<(), String> {
         match self {
             Step::Clone => clone_repo(ctx, item, log),
@@ -32,11 +30,7 @@ impl Step {
     }
 }
 
-/// Clone the repo if missing.
-///
-/// On failure returns the failure entry, e.g. `owner/name (clone)`; warnings
-/// and error details have already gone to `log`. The `==== repo ====` header is
-/// the caller's.
+/// Clones the repo if missing; on failure returns the failure entry, e.g. `owner/name (clone)`, after logging details.
 pub fn clone_repo(ctx: &Ctx, item: &RepoItem, log: &mut Log) -> Result<(), String> {
     let (repo, branch) = (&item.repo, &item.branch);
     let dest = item.dest(&ctx.cfg.dest_dir);
@@ -68,9 +62,7 @@ pub fn clone_repo(ctx: &Ctx, item: &RepoItem, log: &mut Log) -> Result<(), Strin
     Ok(())
 }
 
-/// GitHub fork sync, then local fast-forward of a cloned repo.
-///
-/// Failure handling is as for [`clone_repo`].
+/// Syncs the fork on GitHub, then fast-forwards the local clone; failures as for [`clone_repo`].
 pub async fn sync_repo(ctx: &Ctx, item: &RepoItem, log: &mut Log) -> Result<(), String> {
     let (repo, branch) = (&item.repo, &item.branch);
     let dest = item.dest(&ctx.cfg.dest_dir);

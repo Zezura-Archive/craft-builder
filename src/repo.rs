@@ -1,4 +1,4 @@
-//! A configured repo, name validation and the `--only` matcher (spec §3.3, §3.4).
+//! A configured repo, name validation and the `--only` matcher.
 
 use anyhow::{Result, bail};
 use regex::Regex;
@@ -29,14 +29,12 @@ pub struct RepoItem {
 }
 
 impl RepoItem {
-    /// Text after the first `/`.
     pub fn name(&self) -> &str {
         self.repo
             .split_once('/')
             .map_or(&self.repo, |(_, name)| name)
     }
 
-    /// Text before the first `/`.
     pub fn owner(&self) -> &str {
         self.repo.split_once('/').map_or("", |(owner, _)| owner)
     }
@@ -50,7 +48,6 @@ impl RepoItem {
         }
     }
 
-    /// `dest_dir/<name>`.
     pub fn dest(&self, dest_dir: &Path) -> PathBuf {
         dest_dir.join(self.name())
     }
@@ -68,13 +65,12 @@ impl RepoItem {
             || (!self.parent.is_empty() && w == self.parent.to_lowercase())
     }
 
-    /// ADMIN, MAINTAIN or WRITE.
+    /// Whether the viewer can push (ADMIN, MAINTAIN or WRITE).
     pub fn can_write(&self) -> bool {
         matches!(self.permission.as_str(), "ADMIN" | "MAINTAIN" | "WRITE")
     }
 }
 
-/// A single path segment of a name: plain characters, not `.` or `..`.
 fn is_plain_segment(s: &str) -> bool {
     static SEGMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]+$").unwrap());
     SEGMENT.is_match(s) && s != "." && s != ".."
@@ -89,7 +85,7 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// Check a repo's `owner/name`, its parent and its branch with the same rule.
+/// Checks that a repo's `owner/name`, its parent and its branch are safe to use in paths, URLs and git config.
 pub fn validate(item: &RepoItem) -> Result<(), String> {
     let plain = |s: &str| {
         s.split_once('/')
@@ -110,7 +106,6 @@ pub fn validate(item: &RepoItem) -> Result<(), String> {
     Ok(())
 }
 
-/// Fail if two items would share a `dest_dir/<name>`.
 pub fn ensure_unique_names(items: &[RepoItem]) -> Result<()> {
     let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for item in items {

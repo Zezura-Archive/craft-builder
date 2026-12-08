@@ -1,4 +1,4 @@
-//! Phase 3: build one synced repo for Linux and Windows (spec §6).
+//! Phase 3: build one synced repo for Linux and Windows.
 
 pub mod deps;
 pub mod fonts;
@@ -14,7 +14,6 @@ use deps::Sources;
 use kind::BuildKind;
 use target::{LINUX, WINDOWS};
 
-/// Result of [`build_repo`].
 #[derive(Debug, Default)]
 pub struct BuildOutcome {
     /// Failure entries to record, e.g. `owner/name (build: linux-x86_64)`.
@@ -23,8 +22,7 @@ pub struct BuildOutcome {
     pub releasable: bool,
 }
 
-/// Spec §6.3 steps 1-8. `env` is the shared build env (with git rewrites from
-/// [`deps::setup_rewrites`]); it is cloned per repo. The `==== build ====` header is the caller's.
+/// Builds one synced repo; `env` carries the git rewrites from [`deps::setup_rewrites`].
 pub fn build_repo(
     cfg: &Config,
     env: &GitEnv,

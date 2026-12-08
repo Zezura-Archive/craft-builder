@@ -1,4 +1,4 @@
-//! What a repo builds: binary, library, Windows-only library or nothing (spec §6.4).
+//! What a repo builds: binary, library, Windows-only library or nothing.
 
 use crate::gitenv::GitEnv;
 use crate::report::Log;
@@ -19,7 +19,6 @@ pub enum BuildKind {
     None,
 }
 
-/// `None` without a `Cargo.toml`, else [`read_metadata`] and [`classify`].
 pub fn repo_build_kind(dir: &Path, name: &str, env: &GitEnv, log: &mut Log) -> Result<BuildKind> {
     if !dir.join("Cargo.toml").exists() {
         return Ok(BuildKind::None);
@@ -27,9 +26,7 @@ pub fn repo_build_kind(dir: &Path, name: &str, env: &GitEnv, log: &mut Log) -> R
     Ok(classify(&read_metadata(dir, env, log)?, name))
 }
 
-/// Run `cargo metadata --no-deps --format-version 1 --locked` in `dir` (all workspace members).
-///
-/// Uses `env.apply_cargo`; a nonzero exit is an error carrying cargo's stderr. Shared with release.
+/// Reads `cargo metadata` for all workspace members; also used by release.
 pub fn read_metadata(dir: &Path, env: &GitEnv, _log: &mut Log) -> Result<Metadata> {
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--no-deps", "--format-version", "1", "--locked"])
@@ -47,12 +44,8 @@ pub fn read_metadata(dir: &Path, env: &GitEnv, _log: &mut Log) -> Result<Metadat
     serde_json::from_slice(&out.stdout).context("failed to parse cargo metadata output")
 }
 
-/// Classify per the jq filter of spec §6.4.
-///
-/// `Bin` if a package named `name` has a target named `name` with kind `bin`.
-/// Else, over packages with a `lib`/`rlib`/`proc-macro` target: none means `None`;
-/// if every one has a non-empty `metadata.docs.rs.targets` whose entries all
-/// contain `windows`, `WindowsLib`; else `Lib` (no docs.rs targets counts as `Lib`).
+/// `Bin` if the package named `name` has a `bin` target of that name; else `None` without library packages,
+/// `WindowsLib` if every library package declares only `windows` docs.rs targets, else `Lib`.
 pub fn classify(meta: &Metadata, name: &str) -> BuildKind {
     let is_bin = meta
         .packages
@@ -86,7 +79,6 @@ fn has_lib_target(pkg: &Package) -> bool {
     })
 }
 
-/// `package.metadata.docs.rs.targets` is non-empty and every entry contains `windows`.
 fn windows_only_docs_targets(pkg: &Package) -> bool {
     pkg.metadata
         .pointer("/docs/rs/targets")

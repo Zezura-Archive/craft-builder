@@ -117,7 +117,7 @@ fn of_kind(items: &[RepoItem], kind: RepoKind) -> Vec<RepoItem> {
     items.iter().filter(|i| i.kind == kind).cloned().collect()
 }
 
-/// Phases 1 and 2: run `step` on every repo (`-j` at a time); returns the successes in list order.
+/// Run `step` on every repo (`-j` at a time); returns the successes in list order.
 async fn step_phase(
     ctx: &Arc<Ctx>,
     step: Step,
@@ -177,7 +177,7 @@ async fn step_phase(
 /// Buffered output and success of one release, keyed by the repo's index in the synced list.
 type ReleaseDone = (usize, String, bool);
 
-/// Phases 3 and 4: git rewrites over all repos, then build each synced app serially.
+/// Git rewrites over all repos, then build each synced app serially.
 /// With release enabled, each built app owned by `fork_owner` is released in the
 /// background (one release at a time) while the next app builds. Release output
 /// is printed between builds, never during one.
@@ -245,7 +245,6 @@ async fn build_phase(
     }
 }
 
-/// Prints the output of releases that have already finished.
 fn print_finished_releases(releases: &mut JoinSet<ReleaseDone>, released: &mut [Option<bool>]) {
     while let Some(joined) = releases.try_join_next() {
         record_release(joined, released);
@@ -260,7 +259,6 @@ fn record_release(joined: Result<ReleaseDone, JoinError>, released: &mut [Option
     }
 }
 
-/// Releases one built repo once no other release is running, buffering its output.
 async fn release_task(
     (i, item): (usize, RepoItem),
     ctx: Arc<Ctx>,

@@ -1,4 +1,4 @@
-//! The craft-fonts checkout some repos embed (spec §6.6, §6.7).
+//! The craft-fonts checkout some repos embed.
 
 use crate::clean;
 use crate::config::Config;
@@ -13,9 +13,7 @@ use std::sync::LazyLock;
 
 const CRAFT_FONTS_REPO: &str = "storytold/craft-fonts";
 
-/// The craft-fonts ref `dir` releases with, from `.github/workflows/release.yml`.
-///
-/// `Ok(None)` if the workflow is missing or has no ref (nothing is printed).
+/// The craft-fonts ref `dir` releases with, from `.github/workflows/release.yml`; `None` if there is none.
 pub fn craft_fonts_ref(dir: &Path) -> Result<Option<String>> {
     let workflow = dir.join(".github/workflows/release.yml");
     if !workflow.exists() {
@@ -26,10 +24,7 @@ pub fn craft_fonts_ref(dir: &Path) -> Result<Option<String>> {
     resolve_ref(&text, &workflow)
 }
 
-/// Find and clean the craft-fonts ref in workflow `text` (spec §6.6, regexes and order verbatim).
-///
-/// `workflow` is only for messages. Errors: `{workflow} uses craft-fonts ref {ref}, but
-/// defines no {var}.` and `can't resolve craft-fonts ref '{ref}' in {workflow}.`
+/// Finds and cleans the craft-fonts ref in workflow `text`; `workflow` is only for error messages.
 pub fn resolve_ref(text: &str, workflow: &Path) -> Result<Option<String>> {
     const VALUE: &str = r"\s*(.*\S)";
     static INPUT: LazyLock<Regex> =
@@ -89,7 +84,6 @@ pub fn resolve_ref(text: &str, workflow: &Path) -> Result<Option<String>> {
     Ok(Some(git_ref))
 }
 
-/// Drop a trailing ` #comment`, then one pair of `"` and one pair of `'`.
 fn clean_ref(raw: &str) -> &str {
     let mut r = raw;
     if let Some(i) = first_comment(r) {
@@ -102,22 +96,14 @@ fn clean_ref(raw: &str) -> &str {
     r
 }
 
-/// Byte index of the first whitespace character directly followed by `#`.
 fn first_comment(s: &str) -> Option<usize> {
     s.char_indices()
         .find(|&(i, c)| c.is_whitespace() && s[i + c.len_utf8()..].starts_with('#'))
         .map(|(i, _)| i)
 }
 
-/// Point `cfg.craft_fonts_cache` at `git_ref` of storytold/craft-fonts (spec §6.7).
-///
-/// Fails unless `dest_dir/craft-fonts` is a synced clone (a fork), so nothing comes from upstream.
-/// Recreate the cache when it is not a git checkout or its git common dir differs from that
-/// clone's: a detached `git worktree add` of the clone (after `worktree prune`).
-/// Fetch the ref from origin unless it is a local 40-hex commit (then use `FETCH_HEAD`'s
-/// sha), then `git -c advice.detachedHead=false checkout --quiet --force --detach`.
-/// Uses the git CLI through `env.apply`; prints the messages of §6.7 and
-/// `Using storytold/craft-fonts@{ref}`. The caller sets `CRAFT_FONTS_DIR`/`_REQUIRED`.
+/// Points `cfg.craft_fonts_cache` at `git_ref` of storytold/craft-fonts. Errors unless `dest_dir/craft-fonts` is a synced fork clone, so nothing comes from upstream.
+/// The caller sets `CRAFT_FONTS_DIR` and `CRAFT_FONTS_REQUIRED`.
 pub fn prepare_craft_fonts(cfg: &Config, env: &GitEnv, git_ref: &str, log: &mut Log) -> Result<()> {
     let dir = &cfg.craft_fonts_cache;
     let synced = cfg.dest_dir.join("craft-fonts");
@@ -172,7 +158,6 @@ pub fn prepare_craft_fonts(cfg: &Config, env: &GitEnv, git_ref: &str, log: &mut 
     Ok(())
 }
 
-/// Replace `dir` with a detached worktree of the clone `synced`.
 fn recreate(cfg: &Config, dir: &Path, synced: &Path, env: &GitEnv, log: &mut Log) -> Result<()> {
     let keep = [&*cfg.dest_dir, &cfg.build_dir, &cfg.cargo_target_dir];
     ensure!(
@@ -203,7 +188,6 @@ fn recreate(cfg: &Config, dir: &Path, synced: &Path, env: &GitEnv, log: &mut Log
     )
 }
 
-/// `git -C dir args...`, output through `log`.
 fn run_git(dir: &Path, args: &[&str], env: &GitEnv, log: &mut Log) -> Result<()> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
@@ -217,7 +201,6 @@ fn run(mut cmd: Command, env: &GitEnv, log: &mut Log) -> Result<()> {
     Ok(())
 }
 
-/// Trimmed stdout of `git -C dir args...`.
 fn git_output(dir: &Path, args: &[&str], env: &GitEnv) -> Result<String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);

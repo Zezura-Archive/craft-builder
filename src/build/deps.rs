@@ -1,4 +1,4 @@
-//! Cargo git dependencies redirected to local clones or forks (spec §6.2, §6.5).
+//! Cargo git dependencies redirected to local clones or forks.
 
 use crate::gitenv::GitEnv;
 use crate::repo::RepoItem;
@@ -18,10 +18,7 @@ pub struct Sources {
     pub fork: HashMap<String, String>,
 }
 
-/// Add the `insteadOf` rewrites to `env` over ALL configured apps and libraries (spec §6.2) and print the notes.
-///
-/// A clone in `dest_dir` gets `file://` rewrites for the `.git` and plain URLs of its
-/// upstream; a fork without a clone gets one rewrite to the fork.
+/// Adds `insteadOf` rewrites to `env` for every configured app and library; returns where each upstream now comes from.
 pub fn setup_rewrites(
     items: &[RepoItem],
     dest_dir: &Path,
@@ -56,14 +53,7 @@ pub fn setup_rewrites(
     sources
 }
 
-/// Make sure the commits pinned in `dir/Cargo.lock` exist in their redirected clones (spec §6.5).
-///
-/// No `Cargo.lock`: nothing. For each `source = "git+https://github.com/..#<40-hex>"` line
-/// (regex verbatim in the spec), once per upstream/sha: if `sources.local` has the upstream
-/// and `crate::git::has_commit` is false, queue the sha; else if no local or fork source and not
-/// collect it as unredirected. Any unredirected source (GitHub or not) is an error naming
-/// each one. Per clone with missing shas: print `Fetching N pinned commit(s) into {dir}...`,
-/// then `crate::git::fetch_cli`. Never modifies `Cargo.lock`.
+/// Ensures the commits pinned in `dir/Cargo.lock` exist in their redirected clones, fetching missing ones. Errors if a git dependency would come from upstream.
 pub fn prepare_git_deps(
     sources: &mut Sources,
     dir: &Path,
@@ -114,8 +104,6 @@ pub fn prepare_git_deps(
     Ok(())
 }
 
-/// `(upstream, sha)` of a Cargo.lock `source = "git+<url>#<sha>"` line.
-///
 /// A GitHub URL gives `owner/name`; any other URL is returned whole.
 fn parse_git_source(line: &str) -> Option<(String, String)> {
     static RE: LazyLock<Regex> = LazyLock::new(|| {

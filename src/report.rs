@@ -1,4 +1,4 @@
-//! Output sink, failure list and final summary (spec §4, §9).
+//! Output sink, failure list and final summary.
 
 use crate::config::Config;
 use std::fmt::Display;
@@ -26,7 +26,6 @@ impl Log {
         Self(Sink::Buffered(String::new()))
     }
 
-    /// Print a line to stdout.
     pub fn out(&mut self, msg: impl Display) {
         match &mut self.0 {
             Sink::Live => println!("{msg}"),
@@ -34,7 +33,6 @@ impl Log {
         }
     }
 
-    /// Print a line to stderr (merged into the buffer when buffered).
     pub fn err(&mut self, msg: impl Display) {
         match &mut self.0 {
             Sink::Live => eprintln!("{msg}"),
@@ -89,7 +87,6 @@ pub fn print_block(block: &str) {
     let _ = io::stdout().lock().write_all(block.as_bytes());
 }
 
-/// Print sccache's hit/miss stats when it is the compiler wrapper.
 pub fn sccache_stats(cfg: &Config) {
     if Path::new(&cfg.rustc_wrapper)
         .file_name()
@@ -103,7 +100,7 @@ pub fn sccache_stats(cfg: &Config) {
     }
 }
 
-/// Print the final summary and return the exit code (1 if any failure).
+/// Prints the final summary; exit code 1 if any failure.
 pub fn summary(cfg: &Config, processed: usize, failures: &Failures) -> ExitCode {
     println!();
     println!(

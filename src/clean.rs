@@ -1,11 +1,11 @@
-//! `--clean`: delete the build caches (spec §8).
+//! `--clean`: delete the build caches.
 
 use crate::config::Config;
 use crate::tools::find_in_path;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Stop sccache, then remove the cargo target dir and sccache dir. True if both succeeded.
+/// True if both caches were removed (or absent).
 pub fn run(cfg: &Config) -> bool {
     if find_in_path("sccache").is_some() {
         let _ = Command::new("sccache")
@@ -29,7 +29,6 @@ pub fn run(cfg: &Config) -> bool {
     ok
 }
 
-/// `path` and, if it exists, its canonical form.
 fn variants(path: &Path) -> Vec<PathBuf> {
     let mut all = vec![path.to_owned()];
     all.extend(path.canonicalize().ok().filter(|c| c != path));
@@ -50,7 +49,7 @@ pub fn is_protected(path: &Path, home: &Path, keep: &[&Path]) -> bool {
     })
 }
 
-/// Remove `dir` unless it is protected (see [`is_protected`]). True on success (including nothing to remove).
+/// Removes `dir` unless protected; true on success or if it does not exist.
 pub fn remove_cache_dir(label: &str, dir: &Path, home: &Path, keep: &[&Path]) -> bool {
     if !dir.exists() {
         println!("No {label} at {}; nothing to remove.", dir.display());

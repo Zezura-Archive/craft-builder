@@ -1,11 +1,11 @@
-//! Required external commands (spec §2.3).
+//! Required external commands.
 
 use crate::config::Config;
 use anyhow::{Result, bail};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// Find `name` on PATH (or check it directly if it contains a `/`).
+/// Also accepts a path containing `/`.
 pub fn find_in_path(name: &str) -> Option<PathBuf> {
     let is_exec = |p: &Path| {
         p.metadata()
