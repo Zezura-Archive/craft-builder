@@ -1,9 +1,9 @@
 //! Environment for child processes (git, cargo), applied per `Command`.
 //!
-//! The process environment is never mutated.
+//! The process environment is never mutated. Only git and `cargo fetch` get the GitHub token;
+//! cargo builds run untrusted build scripts and proc macros, so they get none.
 
 use crate::config::Config;
-use crate::tools::find_in_path;
 use std::fmt;
 use std::process::Command;
 
@@ -11,8 +11,14 @@ pub const TOKEN_VAR: &str = "CRAFT_BUILDER_GH_TOKEN";
 
 const CREDENTIAL_HELPER: &str = r#"!f() { test "$1" = get && echo username=x-access-token && printf 'password=%s\n' "$CRAFT_BUILDER_GH_TOKEN"; }; f"#;
 
-/// Cargo's helper when `gh` is installed: it finds the token itself, so cargo never sees ours.
-const GH_CREDENTIAL_HELPER: &str = "!gh auth git-credential";
+/// Every variable that can carry a GitHub token to a child.
+const TOKEN_VARS: [&str; 4] = [TOKEN_VAR, "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"];
+
+/// A git child that moves fewer than `LIMIT` bytes/s for `TIME` seconds fails instead of hanging.
+const HTTP_LOW_SPEED: [(&str, &str); 2] = [
+    ("GIT_HTTP_LOW_SPEED_LIMIT", "1000"),
+    ("GIT_HTTP_LOW_SPEED_TIME", "60"),
+];
 
 /// Variables cleared on every child unless set again with [`GitEnv::set`].
 const CLEARED: [&str; 2] = ["CRAFT_FONTS_DIR", "CRAFT_FONTS_REQUIRED"];
@@ -21,7 +27,6 @@ const CLEARED: [&str; 2] = ["CRAFT_FONTS_DIR", "CRAFT_FONTS_REQUIRED"];
 pub struct GitEnv {
     inherited_count: usize,
     token: String,
-    cargo_uses_gh: bool,
     config: Vec<(String, String)>,
     vars: Vec<(String, String)>,
 }
@@ -36,7 +41,6 @@ impl fmt::Debug for GitEnv {
         vars.push((TOKEN_VAR, "<redacted>"));
         f.debug_struct("GitEnv")
             .field("inherited_count", &self.inherited_count)
-            .field("cargo_uses_gh", &self.cargo_uses_gh)
             .field("config", &self.config)
             .field("vars", &vars)
             .finish()
@@ -50,20 +54,14 @@ impl GitEnv {
             .ok()
             .and_then(|c| c.trim().parse().ok())
             .unwrap_or(0);
-        Self::with_inherited_count(cfg, token, inherited, find_in_path("gh").is_some())
+        Self::with_inherited_count(cfg, token, inherited)
     }
 
-    /// Like [`GitEnv::new`] with an explicit inherited `GIT_CONFIG_COUNT` and `gh` availability.
-    pub fn with_inherited_count(
-        cfg: &Config,
-        token: &str,
-        inherited_count: usize,
-        gh_installed: bool,
-    ) -> Self {
+    /// Like [`GitEnv::new`] with an explicit inherited `GIT_CONFIG_COUNT`.
+    pub fn with_inherited_count(cfg: &Config, token: &str, inherited_count: usize) -> Self {
         let mut env = Self {
             inherited_count,
             token: token.to_owned(),
-            cargo_uses_gh: gh_installed,
             config: Vec::new(),
             vars: Vec::new(),
         };
@@ -91,37 +89,29 @@ impl GitEnv {
         }
     }
 
-    pub fn config_entries(&self) -> &[(String, String)] {
-        &self.config
-    }
-
-    /// For git children: the token and the env-var credential helper.
+    /// For git children, and `cargo fetch` (which runs no build code): the token and the env-var credential helper.
     pub fn apply(&self, cmd: &mut Command) {
         self.apply_with(cmd, true);
     }
 
-    /// For cargo children: `gh`'s credential helper if installed, else as [`GitEnv::apply`].
+    /// For cargo builds and metadata: no token variable and no credential helper.
     pub fn apply_cargo(&self, cmd: &mut Command) {
-        self.apply_with(cmd, !self.cargo_uses_gh);
+        self.apply_with(cmd, false);
     }
 
-    fn apply_with(&self, cmd: &mut Command, env_helper: bool) {
-        for var in CLEARED {
+    fn apply_with(&self, cmd: &mut Command, credentialed: bool) {
+        for var in CLEARED.into_iter().chain(TOKEN_VARS) {
             cmd.env_remove(var);
         }
         cmd.envs(self.vars.iter().map(|(k, v)| (k, v)));
         cmd.env("GIT_TERMINAL_PROMPT", "0");
-        let helper = if env_helper {
+        cmd.envs(HTTP_LOW_SPEED);
+        const KEY: &str = "credential.https://github.com.helper";
+        let mut helpers = vec![(KEY.to_owned(), String::new())];
+        if credentialed {
             cmd.env(TOKEN_VAR, &self.token);
-            CREDENTIAL_HELPER
-        } else {
-            GH_CREDENTIAL_HELPER
-        };
-        let helpers = [
-            ("credential.https://github.com.helper", ""),
-            ("credential.https://github.com.helper", helper),
-        ]
-        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+            helpers.push((KEY.to_owned(), CREDENTIAL_HELPER.to_owned()));
+        }
         let config = self.config.iter().chain(&helpers);
         cmd.env(
             "GIT_CONFIG_COUNT",
@@ -132,6 +122,25 @@ impl GitEnv {
             cmd.env(format!("GIT_CONFIG_KEY_{n}"), key);
             cmd.env(format!("GIT_CONFIG_VALUE_{n}"), value);
         }
+    }
+}
+
+/// Panics unless `cmd` removes every token variable and sets no credential helper.
+#[cfg(test)]
+pub fn assert_no_token(cmd: &Command) {
+    for (key, value) in cmd.get_envs() {
+        let key = key.to_string_lossy();
+        if TOKEN_VARS.contains(&&*key) {
+            assert_eq!(value, None, "{key} must be removed");
+        }
+        let value = value.map(|v| v.to_string_lossy());
+        assert_ne!(value.as_deref(), Some(CREDENTIAL_HELPER), "{key}");
+    }
+    for var in TOKEN_VARS {
+        assert!(
+            cmd.get_envs().any(|(k, _)| k == var),
+            "{var} must be removed"
+        );
     }
 }
 
@@ -164,18 +173,18 @@ mod tests {
             .collect()
     }
 
-    fn base_gh(inherited: usize, gh: bool) -> GitEnv {
+    fn base_with_token(token: &str, inherited: usize) -> GitEnv {
         let cfg = Config::from_lookup(
             &Options::default(),
             &Default::default(),
             Path::new("/home/u"),
             |_| None,
         );
-        GitEnv::with_inherited_count(&cfg, "tok", inherited, gh)
+        GitEnv::with_inherited_count(&cfg, token, inherited)
     }
 
     fn base(inherited: usize) -> GitEnv {
-        base_gh(inherited, true)
+        base_with_token("tok", inherited)
     }
 
     #[test]
@@ -231,32 +240,32 @@ mod tests {
     }
 
     #[test]
-    fn cargo_with_gh_gets_gh_helper_and_no_token() {
+    fn cargo_gets_no_token_and_no_credential_helper() {
+        let mut cmd = Command::new("true");
+        base(0).apply_cargo(&mut cmd);
+        assert_no_token(&cmd);
         let vars = cargo_env_of(&base(0));
-        assert!(!vars.contains_key(TOKEN_VAR));
+        assert_eq!(vars["GIT_CONFIG_COUNT"].as_deref(), Some("3"));
         assert_eq!(vars["GIT_CONFIG_VALUE_2"].as_deref(), Some(""));
-        assert_eq!(
-            vars["GIT_CONFIG_VALUE_3"].as_deref(),
-            Some(GH_CREDENTIAL_HELPER)
-        );
-        assert_eq!(vars["GIT_CONFIG_COUNT"].as_deref(), Some("4"));
+        assert!(!vars.contains_key("GIT_CONFIG_KEY_3"));
         assert_eq!(vars["GIT_TERMINAL_PROMPT"].as_deref(), Some("0"));
     }
 
     #[test]
-    fn cargo_without_gh_falls_back_to_env_helper() {
-        let vars = cargo_env_of(&base_gh(0, false));
-        assert_eq!(vars[TOKEN_VAR].as_deref(), Some("tok"));
-        assert_eq!(
-            vars["GIT_CONFIG_VALUE_3"].as_deref(),
-            Some(CREDENTIAL_HELPER)
-        );
+    fn git_children_drop_other_token_vars_and_get_low_speed_limits() {
+        let vars = env_of(&base(0));
+        for var in &TOKEN_VARS[1..] {
+            assert_eq!(vars.get(*var), Some(&None), "{var} must be removed");
+        }
+        assert_eq!(vars["GIT_HTTP_LOW_SPEED_LIMIT"].as_deref(), Some("1000"));
+        assert_eq!(vars["GIT_HTTP_LOW_SPEED_TIME"].as_deref(), Some("60"));
     }
 
     #[test]
     fn debug_redacts_token() {
-        let text = format!("{:?}", base(0));
-        assert!(!text.contains("tok\""), "{text}");
+        let env = base_with_token("s3cr3t-tok-9f2", 0);
+        let text = format!("{env:?}");
+        assert!(!text.contains("s3cr3t-tok-9f2"), "{text}");
         assert!(text.contains("<redacted>"));
     }
 

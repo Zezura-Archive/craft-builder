@@ -96,6 +96,15 @@ pub fn build_repo(
         return out;
     }
 
+    if let Err(err) = deps::fetch_dependencies(&dir, &env, log) {
+        log.err(format!("Error: {err:#}"));
+        log.err(format!(
+            "WARNING: failed to fetch the dependencies of {repo}; not building it."
+        ));
+        fail(&mut out, "fetch dependencies");
+        return out;
+    }
+
     let mut built = true;
     let windows_result = if kind == BuildKind::WindowsLib {
         log.out(format!(

@@ -2,11 +2,12 @@
 
 use crate::gitenv::GitEnv;
 use crate::repo::RepoItem;
-use crate::report::Log;
+use crate::report::{CARGO_TIMEOUT, Log};
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::LazyLock;
 
 /// Where git dependencies come from; lives across all repos of a run.
@@ -104,6 +105,23 @@ pub fn prepare_git_deps(
     Ok(())
 }
 
+/// Downloads every crate `dir/Cargo.lock` pins, with the GitHub token. `cargo fetch` runs no build code,
+/// so the builds can then run `--offline` without credentials.
+pub fn fetch_dependencies(dir: &Path, env: &GitEnv, log: &mut Log) -> Result<()> {
+    let status = log
+        .run_with_timeout(&mut fetch_command(dir, env), CARGO_TIMEOUT)
+        .context("failed to run cargo fetch")?;
+    ensure!(status.success(), "cargo fetch failed ({status})");
+    Ok(())
+}
+
+fn fetch_command(dir: &Path, env: &GitEnv) -> Command {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["fetch", "--locked"]).current_dir(dir);
+    env.apply(&mut cmd);
+    cmd
+}
+
 /// A GitHub URL gives `owner/name`; any other URL is returned whole.
 fn parse_git_source(line: &str) -> Option<(String, String)> {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -170,7 +188,7 @@ mod tests {
             Path::new("/home/u"),
             |_| None,
         );
-        GitEnv::with_inherited_count(&cfg, "tok", 0, true)
+        GitEnv::with_inherited_count(&cfg, "tok", 0)
     }
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -179,6 +197,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn fetch_command_is_locked_and_carries_the_token() {
+        let cmd = fetch_command(Path::new("."), &env());
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["fetch", "--locked"]);
+        let token = cmd.get_envs().find(|(k, _)| *k == "CRAFT_BUILDER_GH_TOKEN");
+        assert_eq!(token.and_then(|(_, v)| v), Some("tok".as_ref()));
     }
 
     #[test]

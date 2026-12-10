@@ -4,7 +4,7 @@ use super::kind::BuildKind;
 use crate::config::Config;
 use crate::git;
 use crate::gitenv::GitEnv;
-use crate::report::Log;
+use crate::report::{CARGO_TIMEOUT, Log};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::process::Command;
@@ -63,13 +63,11 @@ pub fn build_target(
     let args = cargo_args(target, kind, name, workspace, locked);
 
     log.out(format_args!("Building {name} for {}...", target.label));
-    let mut cmd = Command::new("cargo");
     let target_dir = cfg.cargo_target_dir.join(target.target_dir);
-    cmd.args(&args).current_dir(dir);
-    env.apply_cargo(&mut cmd);
-    cmd.env("CARGO_TARGET_DIR", &target_dir);
-    cmd.envs(target.extra_env.iter().copied());
-    let status = log.run(&mut cmd).context("failed to run cargo")?;
+    let mut cmd = build_command(env, target, &args, dir, &target_dir);
+    let status = log
+        .run_with_timeout(&mut cmd, CARGO_TIMEOUT)
+        .context("failed to run cargo")?;
     if !status.success() {
         bail!("cargo {} failed ({status})", args[0]);
     }
@@ -96,6 +94,22 @@ pub fn build_target(
     Ok(())
 }
 
+/// The build runs untrusted build scripts: no token, and `cargo fetch` has already downloaded everything.
+fn build_command(
+    env: &GitEnv,
+    target: &Target,
+    args: &[String],
+    dir: &Path,
+    target_dir: &Path,
+) -> Command {
+    let mut cmd = Command::new("cargo");
+    cmd.args(args).current_dir(dir);
+    env.apply_cargo(&mut cmd);
+    cmd.env("CARGO_TARGET_DIR", target_dir);
+    cmd.envs(target.extra_env.iter().copied());
+    cmd
+}
+
 fn cargo_args(
     target: &Target,
     kind: BuildKind,
@@ -105,6 +119,7 @@ fn cargo_args(
 ) -> Vec<String> {
     let mut args: Vec<String> = target.cargo_args.iter().map(|a| a.to_string()).collect();
     args.push("--release".into());
+    args.push("--offline".into());
     if locked {
         args.push("--locked".into());
     }
@@ -132,6 +147,7 @@ mod tests {
                 "--target",
                 "x86_64-unknown-linux-gnu.2.35",
                 "--release",
+                "--offline",
                 "--locked",
                 "-p",
                 "app",
@@ -151,6 +167,7 @@ mod tests {
                 "--target",
                 "x86_64-pc-windows-msvc",
                 "--release",
+                "--offline",
                 "--lib",
                 "--workspace"
             ]
@@ -160,6 +177,19 @@ mod tests {
     #[test]
     fn lib_with_default_members_has_no_workspace() {
         let args = cargo_args(&WINDOWS, BuildKind::WindowsLib, "l", false, true);
-        assert_eq!(args[4..], ["--release", "--locked", "--lib"]);
+        assert_eq!(args[4..], ["--release", "--offline", "--locked", "--lib"]);
+    }
+
+    #[test]
+    fn build_command_carries_no_token() {
+        let cfg = Config::from_lookup(
+            &crate::cli::Options::default(),
+            &Default::default(),
+            Path::new("/home/u"),
+            |_| None,
+        );
+        let env = GitEnv::new(&cfg, "tok");
+        let cmd = build_command(&env, &LINUX, &[], Path::new("."), Path::new("/t"));
+        crate::gitenv::assert_no_token(&cmd);
     }
 }

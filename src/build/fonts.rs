@@ -332,7 +332,7 @@ mod tests {
         );
         let mut cfg_home = cfg.clone();
         cfg_home.craft_fonts_cache = cfg.home.clone();
-        let env = GitEnv::with_inherited_count(&cfg, "tok", 0, true);
+        let env = GitEnv::with_inherited_count(&cfg, "tok", 0);
         for cache in [cfg.home.clone(), cfg.dest_dir.clone(), "/".into()] {
             cfg_home.craft_fonts_cache = cache.clone();
             let err = recreate(
@@ -362,7 +362,7 @@ mod tests {
             |_| None,
         );
         cfg.dest_dir = "/nonexistent-clone-dir".into();
-        let env = GitEnv::with_inherited_count(&cfg, "tok", 0, true);
+        let env = GitEnv::with_inherited_count(&cfg, "tok", 0);
         let err = prepare_craft_fonts(&cfg, &env, "main", &mut Log::buffered()).unwrap_err();
         assert_eq!(
             err.to_string(),

@@ -28,12 +28,9 @@ pub fn repo_build_kind(dir: &Path, name: &str, env: &GitEnv, log: &mut Log) -> R
 
 /// Reads `cargo metadata` for all workspace members; also used by release.
 pub fn read_metadata(dir: &Path, env: &GitEnv, _log: &mut Log) -> Result<Metadata> {
-    let mut cmd = Command::new("cargo");
-    cmd.args(["metadata", "--no-deps", "--format-version", "1", "--locked"])
-        .current_dir(dir)
-        .stdin(Stdio::null());
-    env.apply_cargo(&mut cmd);
-    let out = cmd.output().context("failed to run cargo metadata")?;
+    let out = metadata_command(dir, env)
+        .output()
+        .context("failed to run cargo metadata")?;
     if !out.status.success() {
         bail!(
             "cargo metadata failed ({}): {}",
@@ -42,6 +39,15 @@ pub fn read_metadata(dir: &Path, env: &GitEnv, _log: &mut Log) -> Result<Metadat
         );
     }
     serde_json::from_slice(&out.stdout).context("failed to parse cargo metadata output")
+}
+
+fn metadata_command(dir: &Path, env: &GitEnv) -> Command {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["metadata", "--no-deps", "--format-version", "1", "--locked"])
+        .current_dir(dir)
+        .stdin(Stdio::null());
+    env.apply_cargo(&mut cmd);
+    cmd
 }
 
 /// `Bin` if the package named `name` has a `bin` target of that name; else `None` without library packages,
@@ -163,6 +169,18 @@ mod tests {
     fn no_lib_targets_is_none() {
         let m = meta(vec![package("t", vec![target("t", "test")], None)]);
         assert_eq!(classify(&m, "other"), BuildKind::None);
+    }
+
+    #[test]
+    fn metadata_command_carries_no_token() {
+        let cfg = crate::config::Config::from_lookup(
+            &crate::cli::Options::default(),
+            &Default::default(),
+            Path::new("/home/u"),
+            |_| None,
+        );
+        let cmd = metadata_command(Path::new("."), &GitEnv::new(&cfg, "tok"));
+        crate::gitenv::assert_no_token(&cmd);
     }
 
     #[test]
