@@ -2,7 +2,6 @@
 
 use super::kind::BuildKind;
 use crate::config::Config;
-use crate::git;
 use crate::gitenv::GitEnv;
 use crate::report::{CARGO_TIMEOUT, Log};
 use anyhow::{Context, Result, bail};
@@ -59,8 +58,7 @@ pub fn build_target(
         .unwrap_or_default()
         .lines()
         .any(|line| line.starts_with("default-members"));
-    let locked = git::is_tracked(dir, "Cargo.lock").unwrap_or(false);
-    let args = cargo_args(target, kind, name, workspace, locked);
+    let args = cargo_args(target, kind, name, workspace);
 
     log.out(format_args!("Building {name} for {}...", target.label));
     let target_dir = cfg.cargo_target_dir.join(target.target_dir);
@@ -110,19 +108,10 @@ fn build_command(
     cmd
 }
 
-fn cargo_args(
-    target: &Target,
-    kind: BuildKind,
-    name: &str,
-    workspace: bool,
-    locked: bool,
-) -> Vec<String> {
+fn cargo_args(target: &Target, kind: BuildKind, name: &str, workspace: bool) -> Vec<String> {
     let mut args: Vec<String> = target.cargo_args.iter().map(|a| a.to_string()).collect();
     args.push("--release".into());
-    args.push("--offline".into());
-    if locked {
-        args.push("--locked".into());
-    }
+    args.extend(["--offline", "--locked"].map(String::from));
     if kind == BuildKind::Bin {
         args.extend(["-p", name, "--bin", name].map(String::from));
     } else {
@@ -139,9 +128,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bin_selection_locked() {
+    fn bin_selection() {
         assert_eq!(
-            cargo_args(&LINUX, BuildKind::Bin, "app", true, true),
+            cargo_args(&LINUX, BuildKind::Bin, "app", true),
             [
                 "zigbuild",
                 "--target",
@@ -158,9 +147,9 @@ mod tests {
     }
 
     #[test]
-    fn lib_with_workspace_unlocked() {
+    fn lib_with_workspace() {
         assert_eq!(
-            cargo_args(&WINDOWS, BuildKind::Lib, "l", true, false),
+            cargo_args(&WINDOWS, BuildKind::Lib, "l", true),
             [
                 "xwin",
                 "build",
@@ -168,6 +157,7 @@ mod tests {
                 "x86_64-pc-windows-msvc",
                 "--release",
                 "--offline",
+                "--locked",
                 "--lib",
                 "--workspace"
             ]
@@ -176,7 +166,7 @@ mod tests {
 
     #[test]
     fn lib_with_default_members_has_no_workspace() {
-        let args = cargo_args(&WINDOWS, BuildKind::WindowsLib, "l", false, true);
+        let args = cargo_args(&WINDOWS, BuildKind::WindowsLib, "l", false);
         assert_eq!(args[4..], ["--release", "--offline", "--locked", "--lib"]);
     }
 

@@ -54,17 +54,15 @@ pub fn setup_rewrites(
     sources
 }
 
-/// Ensures the commits pinned in `dir/Cargo.lock` exist in their redirected clones, fetching missing ones. Errors if a git dependency would come from upstream.
-pub fn prepare_git_deps(
-    sources: &mut Sources,
-    dir: &Path,
-    env: &GitEnv,
-    log: &mut Log,
-) -> Result<()> {
+/// Ensures the commits pinned in `dir/Cargo.lock` exist in their redirected clones, fetching missing ones.
+/// Errors if there is no tracked `Cargo.lock` or a git dependency would come from upstream.
+pub fn prepare_git_deps(sources: &Sources, dir: &Path, env: &GitEnv, log: &mut Log) -> Result<()> {
     let lock = dir.join("Cargo.lock");
-    if !lock.is_file() {
-        return Ok(());
-    }
+    ensure!(
+        lock.is_file() && crate::git::is_tracked(dir, "Cargo.lock")?,
+        "{} has no Cargo.lock tracked by git; commit one so builds use the pinned dependencies.",
+        dir.display()
+    );
     let text = std::fs::read_to_string(&lock)
         .with_context(|| format!("failed to read {}", lock.display()))?;
 
@@ -207,22 +205,35 @@ mod tests {
         assert_eq!(token.and_then(|(_, v)| v), Some("tok".as_ref()));
     }
 
-    #[test]
-    fn missing_lock_is_fine_and_unredirected_sources_are_an_error() {
-        let dir = temp_dir("lock");
-        let mut sources = Sources::default();
-        let mut log = Log::buffered();
-        prepare_git_deps(&mut sources, &dir, &env(), &mut log).unwrap();
-        assert_eq!(log.into_buffer(), "");
+    /// A git repo at `dir` that tracks `Cargo.lock` with `lock` as its content.
+    fn repo_with_lock(dir: &Path, lock: &str) {
+        let repo = git2::Repository::init(dir).unwrap();
+        std::fs::write(dir.join("Cargo.lock"), lock).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("Cargo.lock")).unwrap();
+        index.write().unwrap();
+    }
 
+    #[test]
+    fn missing_or_untracked_lock_is_an_error() {
+        let dir = temp_dir("lock");
+        git2::Repository::init(&dir).unwrap();
+        for _ in 0..2 {
+            let err = prepare_git_deps(&Sources::default(), &dir, &env(), &mut Log::buffered())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("no Cargo.lock tracked by git"), "{err}");
+            std::fs::write(dir.join("Cargo.lock"), "").unwrap();
+        }
+    }
+
+    #[test]
+    fn unredirected_sources_are_an_error() {
+        let dir = temp_dir("unredirected");
         let github = format!(r#"source = "git+https://github.com/o/r#{SHA}""#);
         let gitlab = format!(r#"source = "git+https://gitlab.com/o/x#{SHA}""#);
-        std::fs::write(
-            dir.join("Cargo.lock"),
-            format!("{github}\n{github}\n{gitlab}\n"),
-        )
-        .unwrap();
-        let err = prepare_git_deps(&mut sources, &dir, &env(), &mut Log::buffered())
+        repo_with_lock(&dir, &format!("{github}\n{github}\n{gitlab}\n"));
+        let err = prepare_git_deps(&Sources::default(), &dir, &env(), &mut Log::buffered())
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -234,12 +245,14 @@ mod tests {
     #[test]
     fn fork_source_is_fine() {
         let dir = temp_dir("fork");
-        let line = format!(r#"source = "git+https://github.com/o/r#{SHA}""#);
-        std::fs::write(dir.join("Cargo.lock"), line).unwrap();
+        repo_with_lock(
+            &dir,
+            &format!(r#"source = "git+https://github.com/o/r#{SHA}""#),
+        );
         let mut sources = Sources::default();
         sources.fork.insert("o/r".into(), "me/r".into());
         let mut log = Log::buffered();
-        prepare_git_deps(&mut sources, &dir, &env(), &mut log).unwrap();
+        prepare_git_deps(&sources, &dir, &env(), &mut log).unwrap();
         assert_eq!(log.into_buffer(), "");
     }
 }

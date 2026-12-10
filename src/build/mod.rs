@@ -26,7 +26,7 @@ pub struct BuildOutcome {
 pub fn build_repo(
     cfg: &Config,
     env: &GitEnv,
-    sources: &mut Sources,
+    sources: &Sources,
     item: &RepoItem,
     log: &mut Log,
 ) -> BuildOutcome {

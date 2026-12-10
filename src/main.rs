@@ -197,7 +197,7 @@ async fn build_phase(
             synced.len()
         ));
     }
-    let mut sources = deps::setup_rewrites(all_items, &ctx.cfg.dest_dir, env, &mut log);
+    let sources = deps::setup_rewrites(all_items, &ctx.cfg.dest_dir, env, &mut log);
 
     let release_env = env.clone();
     let one_at_a_time = Arc::new(Semaphore::new(1));
@@ -210,7 +210,7 @@ async fn build_phase(
         print_finished_releases(&mut releases, &mut released);
         log.header(format_args!("build {}", item.repo));
         let outcome = tokio::task::block_in_place(|| {
-            build::build_repo(&ctx.cfg, env, &mut sources, item, &mut log)
+            build::build_repo(&ctx.cfg, env, &sources, item, &mut log)
         });
         failures.extend(outcome.failures);
         if !ctx.cfg.release || !outcome.releasable {
