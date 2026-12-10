@@ -10,6 +10,7 @@ use crate::git;
 use crate::gitenv::GitEnv;
 use crate::repo::RepoItem;
 use crate::report::Log;
+use anyhow::anyhow;
 use deps::Sources;
 use kind::BuildKind;
 use target::{LINUX, WINDOWS};
@@ -121,7 +122,9 @@ pub fn build_repo(
                 (result, windows_log.into_buffer())
             });
             let linux_result = target::build_target(cfg, &env, build, &dir, name, &LINUX, log);
-            let (windows_result, windows_log) = windows.join().expect("Windows build panicked");
+            let (windows_result, windows_log) = windows
+                .join()
+                .unwrap_or_else(|_| (Err(anyhow!("the Windows build panicked")), String::new()));
             (linux_result, windows_result, windows_log)
         });
         if let Err(err) = linux_result {
