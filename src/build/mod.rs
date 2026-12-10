@@ -45,8 +45,8 @@ pub fn build_repo(
         return out;
     }
 
-    let kind = match kind::repo_build_kind(&dir, name, env) {
-        Ok(kind) => kind,
+    let build = match kind::repo_build(&dir, name, env) {
+        Ok(build) => build,
         Err(err) => {
             log.err(format!("Error: {err:#}"));
             log.err(format!(
@@ -57,6 +57,7 @@ pub fn build_repo(
             return out;
         }
     };
+    let kind = build.kind;
     if kind == BuildKind::None {
         log.out(format!(
             "Not building {repo}: no binary or library targets (sync only)."
@@ -110,16 +111,16 @@ pub fn build_repo(
         log.out(format!(
             "Not building {repo} for Linux: it only declares Windows targets."
         ));
-        target::build_target(cfg, &env, kind, &dir, name, &WINDOWS, log)
+        target::build_target(cfg, &env, build, &dir, name, &WINDOWS, log)
     } else {
         let (linux_result, windows_result, windows_log) = std::thread::scope(|scope| {
             let windows = scope.spawn(|| {
                 let mut windows_log = Log::buffered();
                 let result =
-                    target::build_target(cfg, &env, kind, &dir, name, &WINDOWS, &mut windows_log);
+                    target::build_target(cfg, &env, build, &dir, name, &WINDOWS, &mut windows_log);
                 (result, windows_log.into_buffer())
             });
-            let linux_result = target::build_target(cfg, &env, kind, &dir, name, &LINUX, log);
+            let linux_result = target::build_target(cfg, &env, build, &dir, name, &LINUX, log);
             let (windows_result, windows_log) = windows.join().expect("Windows build panicked");
             (linux_result, windows_result, windows_log)
         });

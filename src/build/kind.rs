@@ -2,7 +2,8 @@
 
 use crate::gitenv::GitEnv;
 use anyhow::{Context, Result, bail};
-use cargo_metadata::{Metadata, Package, TargetKind};
+use cargo_metadata::{Metadata, Package, PackageId, TargetKind};
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -18,11 +19,26 @@ pub enum BuildKind {
     None,
 }
 
-pub fn repo_build_kind(dir: &Path, name: &str, env: &GitEnv) -> Result<BuildKind> {
+/// What to build in a repo.
+#[derive(Clone, Copy, Debug)]
+pub struct RepoBuild {
+    pub kind: BuildKind,
+    /// Library builds pass `--workspace`.
+    pub workspace: bool,
+}
+
+pub fn repo_build(dir: &Path, name: &str, env: &GitEnv) -> Result<RepoBuild> {
     if !dir.join("Cargo.toml").exists() {
-        return Ok(BuildKind::None);
+        return Ok(RepoBuild {
+            kind: BuildKind::None,
+            workspace: false,
+        });
     }
-    Ok(classify(&read_metadata(dir, env)?, name))
+    let meta = read_metadata(dir, env)?;
+    Ok(RepoBuild {
+        kind: classify(&meta, name),
+        workspace: !narrows_default_members(&meta),
+    })
 }
 
 /// Reads `cargo metadata` for all workspace members; also used by release.
@@ -75,6 +91,22 @@ pub fn classify(meta: &Metadata, name: &str) -> BuildKind {
     }
 }
 
+/// Whether the workspace declares `default-members` that differ from cargo's implicit default
+/// (the root package, or every member of a virtual workspace).
+fn narrows_default_members(meta: &Metadata) -> bool {
+    if !meta.workspace_default_members.is_available() {
+        return false;
+    }
+    let implied: HashSet<&PackageId> = match meta.root_package() {
+        Some(root) => HashSet::from([&root.id]),
+        None => meta.workspace_members.iter().collect(),
+    };
+    meta.workspace_default_members
+        .iter()
+        .collect::<HashSet<_>>()
+        != implied
+}
+
 fn has_lib_target(pkg: &Package) -> bool {
     pkg.targets.iter().flat_map(|t| &t.kind).any(|k| {
         matches!(
@@ -121,6 +153,48 @@ mod tests {
                    "workspace_root": "/x", "metadata": null}),
         )
         .unwrap()
+    }
+
+    fn workspace_meta(root: bool, members: &[&str], default_members: &[&str]) -> Metadata {
+        let id = |n: &&str| format!("path+file:///x/{n}#0.1.0");
+        let packages: Vec<Value> = members
+            .iter()
+            .map(|n| {
+                let mut p = package(n, vec![target(n, "lib")], None);
+                if root && *n == members[0] {
+                    p["manifest_path"] = json!("/x/Cargo.toml");
+                } else {
+                    p["manifest_path"] = json!(format!("/x/{n}/Cargo.toml"));
+                }
+                p
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "packages": packages,
+            "workspace_members": members.iter().map(id).collect::<Vec<_>>(),
+            "workspace_default_members": default_members.iter().map(id).collect::<Vec<_>>(),
+            "resolve": null, "target_directory": "/x/target", "version": 1,
+            "workspace_root": "/x", "metadata": null
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn implicit_default_members_do_not_narrow() {
+        let virtual_ws = workspace_meta(false, &["a", "b"], &["a", "b"]);
+        assert!(!narrows_default_members(&virtual_ws));
+        let root_ws = workspace_meta(true, &["a", "b"], &["a"]);
+        assert!(!narrows_default_members(&root_ws));
+        let single = workspace_meta(true, &["a"], &["a"]);
+        assert!(!narrows_default_members(&single));
+    }
+
+    #[test]
+    fn explicit_default_members_narrow() {
+        let virtual_ws = workspace_meta(false, &["a", "b"], &["a"]);
+        assert!(narrows_default_members(&virtual_ws));
+        let root_ws = workspace_meta(true, &["a", "b", "c"], &["a", "b"]);
+        assert!(narrows_default_members(&root_ws));
     }
 
     #[test]
@@ -204,8 +278,10 @@ mod tests {
             |_| None,
         );
         let env = GitEnv::new(&cfg, "tok");
-        let kind = repo_build_kind(&dir, "demo", &env);
+        let build = repo_build(&dir, "demo", &env);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(kind.unwrap(), BuildKind::Bin);
+        let build = build.unwrap();
+        assert_eq!(build.kind, BuildKind::Bin);
+        assert!(build.workspace);
     }
 }

@@ -1,6 +1,6 @@
 //! One cargo build for one target.
 
-use super::kind::BuildKind;
+use super::kind::{BuildKind, RepoBuild};
 use crate::config::Config;
 use crate::gitenv::GitEnv;
 use crate::report::{CARGO_TIMEOUT, Log};
@@ -48,16 +48,13 @@ pub const WINDOWS: Target = Target {
 pub fn build_target(
     cfg: &Config,
     env: &GitEnv,
-    kind: BuildKind,
+    build: RepoBuild,
     dir: &Path,
     name: &str,
     target: &Target,
     log: &mut Log,
 ) -> Result<()> {
-    let workspace = !std::fs::read_to_string(dir.join("Cargo.toml"))
-        .unwrap_or_default()
-        .lines()
-        .any(|line| line.starts_with("default-members"));
+    let RepoBuild { kind, workspace } = build;
     let args = cargo_args(target, kind, name, workspace);
 
     log.out(format_args!("Building {name} for {}...", target.label));
