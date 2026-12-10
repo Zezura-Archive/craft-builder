@@ -115,6 +115,11 @@ pub fn prepare_craft_fonts(cfg: &Config, env: &GitEnv, git_ref: &str, log: &mut 
         synced.join(".git").is_dir(),
         "craft-fonts would come from upstream {CRAFT_FONTS_REPO}; add its fork to `libraries` in the config."
     );
+    ensure!(
+        dir.canonicalize().ok() != synced.canonicalize().ok(),
+        "CRAFT_FONTS_CACHE is the synced craft-fonts clone {}, which the checkout would overwrite; set it to another directory.",
+        synced.display()
+    );
     let want_git =
         git::git_common_dir(&synced).context("failed to find the git dir of craft-fonts")?;
     let have_git = dir
@@ -170,7 +175,7 @@ fn recreate(cfg: &Config, dir: &Path, synced: &Path, env: &GitEnv, log: &mut Log
         dir.display()
     );
     if dir.symlink_metadata().is_ok() {
-        ensure_removable(dir)?;
+        ensure_removable(dir, synced)?;
         std::fs::remove_dir_all(dir)?;
     }
     if let Some(parent) = dir.parent() {
@@ -198,17 +203,35 @@ fn recreate(cfg: &Config, dir: &Path, synced: &Path, env: &GitEnv, log: &mut Log
         .with_context(|| format!("failed to mark {} as a craft-builder cache", dir.display()))
 }
 
-/// Only an empty dir or one carrying [`CACHE_MARKER`] may be deleted.
-fn ensure_removable(dir: &Path) -> Result<()> {
+/// Only an empty dir, one carrying [`CACHE_MARKER`], or a worktree of `synced` (as older versions made, without a marker) may be deleted.
+fn ensure_removable(dir: &Path, synced: &Path) -> Result<()> {
     let is_empty = dir
         .read_dir()
         .is_ok_and(|mut entries| entries.next().is_none());
     ensure!(
-        is_empty || dir.join(CACHE_MARKER).is_file(),
+        is_empty || dir.join(CACHE_MARKER).is_file() || is_worktree_of(dir, synced),
         "{} already exists and craft-builder did not create it; remove it and run again.",
         dir.display()
     );
     Ok(())
+}
+
+/// Whether `dir/.git` is a file pointing into `synced`'s `.git/worktrees/`.
+fn is_worktree_of(dir: &Path, synced: &Path) -> bool {
+    let Some(worktrees) = git::git_common_dir(synced).map(|git_dir| git_dir.join("worktrees"))
+    else {
+        return false;
+    };
+    let Ok(link) = std::fs::read_to_string(dir.join(".git")) else {
+        return false;
+    };
+    link.strip_prefix("gitdir:").is_some_and(|target| {
+        let target = Path::new(target.trim());
+        target
+            .canonicalize()
+            .unwrap_or_else(|_| target.to_owned())
+            .starts_with(worktrees)
+    })
 }
 
 fn run_git(dir: &Path, args: &[&str], env: &GitEnv, log: &mut Log) -> Result<()> {
@@ -389,13 +412,60 @@ mod tests {
         std::fs::write(foreign.join("notes.txt"), "x").unwrap();
         let file = root.join("file");
         std::fs::write(&file, "x").unwrap();
-        let results = [&empty, &marked, &foreign, &file].map(|d| ensure_removable(d));
+        let synced = root.join("synced");
+        let results = [&empty, &marked, &foreign, &file].map(|d| ensure_removable(d, &synced));
         std::fs::remove_dir_all(&root).unwrap();
         assert!(results[0].is_ok() && results[1].is_ok());
         for err in &results[2..] {
             let err = err.as_ref().unwrap_err().to_string();
             assert!(err.contains("craft-builder did not create it"), "{err}");
         }
+    }
+
+    #[test]
+    fn unmarked_worktree_of_the_synced_clone_is_removable() {
+        let root = std::env::temp_dir().join(format!("craft-builder-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (synced, other) = (root.join("synced"), root.join("other"));
+        git2::Repository::init(&synced).unwrap();
+        git2::Repository::init(&other).unwrap();
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("font.ttf"), "x").unwrap();
+        let pointing_at = |repo: &Path| {
+            let target = repo.join(".git/worktrees/cache");
+            std::fs::write(
+                cache.join(".git"),
+                format!("gitdir: {}\n", target.display()),
+            )
+            .unwrap();
+            ensure_removable(&cache, &synced).is_ok()
+        };
+        let results = (pointing_at(&synced), pointing_at(&other));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(results, (true, false));
+    }
+
+    #[test]
+    fn cache_that_is_the_synced_clone_is_refused() {
+        let root = std::env::temp_dir().join(format!("craft-builder-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cfg = crate::config::Config::from_lookup(
+            &crate::cli::Options::default(),
+            &Default::default(),
+            Path::new("/home/u"),
+            |_| None,
+        );
+        cfg.dest_dir = root.clone();
+        cfg.craft_fonts_cache = root.join("craft-fonts");
+        git2::Repository::init(&cfg.craft_fonts_cache).unwrap();
+        let env = GitEnv::with_inherited_count(&cfg, "tok", 0);
+        let err = prepare_craft_fonts(&cfg, &env, "main", &mut Log::buffered()).unwrap_err();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            err.to_string().contains("CRAFT_FONTS_CACHE is the synced"),
+            "{err}"
+        );
     }
 
     #[test]
