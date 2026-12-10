@@ -75,12 +75,12 @@ fn is_plain_segment(s: &str) -> bool {
     SEGMENT.is_match(s) && s != "." && s != ".."
 }
 
-/// Names end up in paths, URLs and git config keys, so only plain ones pass.
-pub fn validate_name(name: &str) -> Result<(), String> {
-    if is_plain_segment(name) {
+/// Names end up in paths, URLs and git config keys, so only plain ones pass. `what` names the value in the error.
+pub fn validate_segment(what: &str, value: &str) -> Result<(), String> {
+    if is_plain_segment(value) {
         Ok(())
     } else {
-        Err("unsafe repository name".into())
+        Err(format!("unsafe {what} {value:?}"))
     }
 }
 
@@ -90,9 +90,12 @@ pub fn validate(item: &RepoItem) -> Result<(), String> {
         s.split_once('/')
             .is_some_and(|(owner, name)| is_plain_segment(owner) && is_plain_segment(name))
     };
-    if !plain(&item.repo) {
-        return Err("unsafe repository name".into());
-    }
+    let (owner, name) = item
+        .repo
+        .split_once('/')
+        .ok_or_else(|| format!("repository {:?} is not owner/name", item.repo))?;
+    validate_segment("owner", owner)?;
+    validate_segment("name", name)?;
     if !item.parent.is_empty() && !plain(&item.parent) {
         return Err(format!("unsafe parent name '{}'", item.parent));
     }
@@ -206,10 +209,25 @@ mod tests {
 
     #[test]
     fn names_must_be_plain() {
-        assert!(validate_name("egui").is_ok() && validate_name("a.b-c_d").is_ok());
+        assert!(
+            validate_segment("name", "egui").is_ok() && validate_segment("name", "a.b-c_d").is_ok()
+        );
         for bad in ["", ".", "..", "a/b", "a b"] {
-            assert!(validate_name(bad).is_err(), "{bad}");
+            assert!(validate_segment("name", bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn validation_errors_name_the_bad_part() {
+        let bad = |repo: &str| validate(&item(repo, "")).unwrap_err();
+        assert_eq!(bad("Me/a b"), r#"unsafe name "a b""#);
+        assert_eq!(bad("../x"), r#"unsafe owner "..""#);
+        assert_eq!(bad("a/b/c"), r#"unsafe name "b/c""#);
+        assert_eq!(bad("plain"), r#"repository "plain" is not owner/name"#);
+        assert_eq!(
+            validate_segment("fork_owner", "a/b").unwrap_err(),
+            r#"unsafe fork_owner "a/b""#
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Config file, environment variables and defaults.
 
 use crate::cli::{Mode, Options};
-use crate::repo::validate_name;
+use crate::repo::validate_segment;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -90,11 +90,11 @@ impl FileConfig {
 
     fn validate_names(&self) -> Result<()> {
         if let Some(owner) = &self.fork_owner {
-            validate_name(owner).map_err(|reason| anyhow!("fork_owner '{owner}': {reason}"))?;
+            validate_segment("fork_owner", owner).map_err(anyhow::Error::msg)?;
         }
         let mut seen = HashSet::new();
         for name in self.libraries.iter().chain(&self.apps) {
-            validate_name(name).map_err(|reason| anyhow!("'{name}': {reason}"))?;
+            validate_segment("repository name", name).map_err(anyhow::Error::msg)?;
             if !seen.insert(name.to_lowercase()) {
                 bail!("'{name}' is listed more than once in apps and libraries");
             }
