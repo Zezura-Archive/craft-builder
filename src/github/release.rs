@@ -127,7 +127,7 @@ pub async fn release_repo(ctx: &Ctx, env: &GitEnv, item: &RepoItem, log: &mut Lo
     let dir = item.dest(&ctx.cfg.dest_dir);
     let gh = &ctx.gh;
 
-    let metadata = read_metadata(&dir, env, log)?;
+    let metadata = read_metadata(&dir, env)?;
     let Some(package) = metadata.packages.iter().find(|p| p.name.as_str() == name) else {
         bail!(
             "no package '{name}' in the cargo metadata of {}.",

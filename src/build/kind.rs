@@ -1,7 +1,6 @@
 //! What a repo builds: binary, library, Windows-only library or nothing.
 
 use crate::gitenv::GitEnv;
-use crate::report::Log;
 use anyhow::{Context, Result, bail};
 use cargo_metadata::{Metadata, Package, TargetKind};
 use std::path::Path;
@@ -19,15 +18,15 @@ pub enum BuildKind {
     None,
 }
 
-pub fn repo_build_kind(dir: &Path, name: &str, env: &GitEnv, log: &mut Log) -> Result<BuildKind> {
+pub fn repo_build_kind(dir: &Path, name: &str, env: &GitEnv) -> Result<BuildKind> {
     if !dir.join("Cargo.toml").exists() {
         return Ok(BuildKind::None);
     }
-    Ok(classify(&read_metadata(dir, env, log)?, name))
+    Ok(classify(&read_metadata(dir, env)?, name))
 }
 
 /// Reads `cargo metadata` for all workspace members; also used by release.
-pub fn read_metadata(dir: &Path, env: &GitEnv, _log: &mut Log) -> Result<Metadata> {
+pub fn read_metadata(dir: &Path, env: &GitEnv) -> Result<Metadata> {
     let out = metadata_command(dir, env)
         .output()
         .context("failed to run cargo metadata")?;
@@ -205,7 +204,7 @@ mod tests {
             |_| None,
         );
         let env = GitEnv::new(&cfg, "tok");
-        let kind = repo_build_kind(&dir, "demo", &env, &mut Log::live());
+        let kind = repo_build_kind(&dir, "demo", &env);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(kind.unwrap(), BuildKind::Bin);
     }

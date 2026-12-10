@@ -45,7 +45,7 @@ pub fn build_repo(
         return out;
     }
 
-    let kind = match kind::repo_build_kind(&dir, name, env, log) {
+    let kind = match kind::repo_build_kind(&dir, name, env) {
         Ok(kind) => kind,
         Err(err) => {
             log.err(format!("Error: {err:#}"));
