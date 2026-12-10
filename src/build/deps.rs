@@ -134,9 +134,11 @@ pub fn prepare_git_deps(
 
 /// Downloads every crate `dir/Cargo.lock` pins, so the builds can run `--offline` without credentials.
 /// `cargo fetch` runs no build scripts, but cargo and rustup take `.cargo/config.toml` and `rust-toolchain.toml`
-/// from the current directory, and those can name programs to run. So it runs from an empty directory under
-/// `cache_root`, not `dir` and not a world-writable one, and gets the token only when some git dependency
-/// comes from a fork (`from_forks`).
+/// from the current directory, and those can name programs to run.
+///
+/// Without a token it runs from `dir`, so the repo's own cargo config applies, with the same trust as the
+/// build that runs its code from there. A fork redirect (`from_forks`) needs the token, so then it runs from
+/// an empty directory under `cache_root`, not `dir` and not a world-writable one, and ignores that config.
 pub fn fetch_dependencies(
     dir: &Path,
     cache_root: &Path,
@@ -144,6 +146,20 @@ pub fn fetch_dependencies(
     from_forks: bool,
     log: &mut Log,
 ) -> Result<()> {
+    let neutral = from_forks
+        .then(|| create_neutral_dir(cache_root))
+        .transpose()?;
+    let mut cmd = fetch_command(dir, neutral.as_deref(), env);
+    let result = log.run_with_timeout(&mut cmd, CARGO_TIMEOUT);
+    if let Some(neutral) = &neutral {
+        let _ = std::fs::remove_dir_all(neutral);
+    }
+    let status = result.context("failed to run cargo fetch")?;
+    ensure!(status.success(), "cargo fetch failed ({status})");
+    Ok(())
+}
+
+fn create_neutral_dir(cache_root: &Path) -> Result<PathBuf> {
     let cwd = cache_root.join(format!("fetch-{}", std::process::id()));
     std::fs::create_dir_all(cache_root)
         .with_context(|| format!("failed to create {}", cache_root.display()))?;
@@ -156,23 +172,23 @@ pub fn fetch_dependencies(
                 cwd.display()
             )
         })?;
-    let mut cmd = fetch_command(&dir.join("Cargo.toml"), &cwd, env, from_forks);
-    let result = log.run_with_timeout(&mut cmd, CARGO_TIMEOUT);
-    let _ = std::fs::remove_dir_all(&cwd);
-    let status = result.context("failed to run cargo fetch")?;
-    ensure!(status.success(), "cargo fetch failed ({status})");
-    Ok(())
+    Ok(cwd)
 }
 
-fn fetch_command(manifest: &Path, cwd: &Path, env: &GitEnv, with_token: bool) -> Command {
+/// With `neutral`, runs there with the token; otherwise runs in `dir` without it.
+fn fetch_command(dir: &Path, neutral: Option<&Path>, env: &GitEnv) -> Command {
     let mut cmd = Command::new("cargo");
     cmd.args(["fetch", "--locked", "--manifest-path"])
-        .arg(manifest)
-        .current_dir(cwd);
-    if with_token {
-        env.apply(&mut cmd);
-    } else {
-        env.apply_cargo(&mut cmd);
+        .arg(dir.join("Cargo.toml"));
+    match neutral {
+        Some(cwd) => {
+            cmd.current_dir(cwd);
+            env.apply(&mut cmd);
+        }
+        None => {
+            cmd.current_dir(dir);
+            env.apply_cargo(&mut cmd);
+        }
     }
     cmd
 }
@@ -315,33 +331,51 @@ mod tests {
     }
 
     #[test]
-    fn fetch_runs_outside_the_clone_on_its_manifest() {
-        let (clone, cwd) = (Path::new("/clone"), Path::new("/neutral"));
-        let cmd = fetch_command(&clone.join("Cargo.toml"), cwd, &env(), false);
+    fn fetch_without_the_token_runs_in_the_repo() {
+        let clone = Path::new("/clone");
+        let cmd = fetch_command(clone, None, &env());
         assert_eq!(
             cmd.get_args().collect::<Vec<_>>(),
             ["fetch", "--locked", "--manifest-path", "/clone/Cargo.toml"]
         );
-        assert_eq!(cmd.get_current_dir(), Some(cwd));
+        assert_eq!(cmd.get_current_dir(), Some(clone));
+        crate::gitenv::assert_no_token(&cmd);
     }
 
     #[test]
-    fn fetch_carries_the_token_only_for_fork_redirects() {
-        let manifest = Path::new("/clone/Cargo.toml");
-        let without = fetch_command(manifest, Path::new("/n"), &env(), false);
-        crate::gitenv::assert_no_token(&without);
-        let with = fetch_command(manifest, Path::new("/n"), &env(), true);
-        assert_eq!(token_of(&with), Some("tok".as_ref()));
+    fn fetch_with_the_token_runs_in_a_neutral_directory() {
+        let (clone, neutral) = (Path::new("/clone"), Path::new("/neutral"));
+        let cmd = fetch_command(clone, Some(neutral), &env());
+        assert_eq!(cmd.get_current_dir(), Some(neutral));
+        assert_eq!(
+            cmd.get_args().last(),
+            Some("/clone/Cargo.toml".as_ref()),
+            "still fetches the repo's lock"
+        );
+        assert_eq!(token_of(&cmd), Some("tok".as_ref()));
     }
 
     #[test]
-    fn fetch_dependencies_removes_its_directory() {
+    fn neutral_fetch_directory_is_private_empty_and_removed() {
         let dir = temp_dir("fetch");
         let root = temp_dir("fetch-root").join("cache");
-        // No Cargo.toml: cargo fails, which is fine; only the cleanup is checked.
-        let _ = fetch_dependencies(&dir, &root, &env(), false, &mut Log::buffered());
+        // No Cargo.toml: cargo fails, which is fine; only the directory is checked.
+        let _ = fetch_dependencies(&dir, &root, &env(), true, &mut Log::buffered());
         let left: Vec<_> = root.read_dir().unwrap().collect();
         assert!(left.is_empty(), "{left:?}");
+
+        let neutral = create_neutral_dir(&root).unwrap();
+        assert_eq!(neutral.read_dir().unwrap().count(), 0);
+        assert!(!neutral.starts_with(&dir));
+        assert!(create_neutral_dir(&root).is_err(), "created fail-if-exists");
+    }
+
+    #[test]
+    fn token_less_fetch_creates_no_directory() {
+        let dir = temp_dir("fetch-plain");
+        let root = temp_dir("fetch-plain-root").join("cache");
+        let _ = fetch_dependencies(&dir, &root, &env(), false, &mut Log::buffered());
+        assert!(!root.exists());
     }
 
     /// A git repo at `dir` that tracks `Cargo.lock` with `lock` as its content.
