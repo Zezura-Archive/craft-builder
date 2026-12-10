@@ -101,7 +101,7 @@ pub fn build_repo(
         }
     };
 
-    if let Err(err) = deps::fetch_dependencies(&dir, &env, from_forks, log) {
+    if let Err(err) = deps::fetch_dependencies(&dir, &cfg.cache_root, &env, from_forks, log) {
         log.err(format!("Error: {err:#}"));
         log.err(format!(
             "WARNING: failed to fetch the dependencies of {repo}; not building it."

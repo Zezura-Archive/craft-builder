@@ -134,10 +134,19 @@ pub fn prepare_git_deps(
 
 /// Downloads every crate `dir/Cargo.lock` pins, so the builds can run `--offline` without credentials.
 /// `cargo fetch` runs no build scripts, but cargo and rustup take `.cargo/config.toml` and `rust-toolchain.toml`
-/// from the current directory, and those can name programs to run. So it runs from an empty directory, not `dir`,
-/// and gets the token only when some git dependency comes from a fork (`from_forks`).
-pub fn fetch_dependencies(dir: &Path, env: &GitEnv, from_forks: bool, log: &mut Log) -> Result<()> {
-    let cwd = std::env::temp_dir().join(format!("craft-builder-fetch-{}", std::process::id()));
+/// from the current directory, and those can name programs to run. So it runs from an empty directory under
+/// `cache_root`, not `dir` and not a world-writable one, and gets the token only when some git dependency
+/// comes from a fork (`from_forks`).
+pub fn fetch_dependencies(
+    dir: &Path,
+    cache_root: &Path,
+    env: &GitEnv,
+    from_forks: bool,
+    log: &mut Log,
+) -> Result<()> {
+    let cwd = cache_root.join(format!("fetch-{}", std::process::id()));
+    std::fs::create_dir_all(cache_root)
+        .with_context(|| format!("failed to create {}", cache_root.display()))?;
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&cwd)
@@ -328,10 +337,11 @@ mod tests {
     #[test]
     fn fetch_dependencies_removes_its_directory() {
         let dir = temp_dir("fetch");
-        let cwd = std::env::temp_dir().join(format!("craft-builder-fetch-{}", std::process::id()));
+        let root = temp_dir("fetch-root").join("cache");
         // No Cargo.toml: cargo fails, which is fine; only the cleanup is checked.
-        let _ = fetch_dependencies(&dir, &env(), false, &mut Log::buffered());
-        assert!(!cwd.exists());
+        let _ = fetch_dependencies(&dir, &root, &env(), false, &mut Log::buffered());
+        let left: Vec<_> = root.read_dir().unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     /// A git repo at `dir` that tracks `Cargo.lock` with `lock` as its content.

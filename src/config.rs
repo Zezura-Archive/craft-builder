@@ -18,6 +18,8 @@ pub struct Config {
     /// `--only` names as given (case preserved).
     pub only: Vec<String>,
     pub dest_dir: PathBuf,
+    /// Default parent of the caches; owned by the user, never written by builds.
+    pub cache_root: PathBuf,
     pub build_dir: PathBuf,
     pub cargo_target_dir: PathBuf,
     /// `CARGO_TARGET_DIR` was set, so the dir may be shared with other projects.
@@ -142,6 +144,7 @@ impl Config {
                 .clone_dir
                 .clone()
                 .unwrap_or_else(|| home.join("repos/craft-apps")),
+            cache_root: cache.clone(),
             build_dir: file
                 .build_dir
                 .clone()
