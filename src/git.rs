@@ -134,10 +134,28 @@ fn fast_forward_checked_out(repo: &Repository, target: &Commit) -> Result<()> {
     if !repo.graph_descendant_of(target.id(), head)? {
         bail!("Not possible to fast-forward, aborting.");
     }
+    let old_tree = repo.find_commit(head)?.tree()?;
     repo.checkout_tree(target.as_object(), Some(CheckoutBuilder::new().safe()))
         .context("local changes would be overwritten by the fast-forward")?;
-    repo.head()?
-        .set_target(target.id(), "merge: fast-forward")?;
+    if let Err(err) = repo
+        .head()
+        .and_then(|mut head| head.set_target(target.id(), "merge: fast-forward"))
+    {
+        // The safe checkout only touched paths without local changes, so forcing them back is lossless.
+        let diff = repo.diff_tree_to_tree(Some(&old_tree), Some(&target.tree()?), None)?;
+        let mut restore = CheckoutBuilder::new();
+        restore.force();
+        for delta in diff.deltas() {
+            for file in [delta.old_file(), delta.new_file()] {
+                if let Some(path) = file.path() {
+                    restore.path(path);
+                }
+            }
+        }
+        repo.checkout_tree(old_tree.as_object(), Some(&mut restore))
+            .context("failed to restore the worktree")?;
+        return Err(err).context("failed to move the branch");
+    }
     Ok(())
 }
 
@@ -358,6 +376,28 @@ mod tests {
         std::fs::write(clone.join("a"), "dirty").unwrap();
         assert!(update(&clone, "main", false).is_err());
         assert_eq!(std::fs::read_to_string(clone.join("a")).unwrap(), "dirty");
+    }
+
+    #[test]
+    fn failed_ref_update_leaves_the_worktree_on_the_old_commit() {
+        let (origin, clone) = origin_and_clone();
+        commit(&origin, "b", "two");
+        std::fs::write(clone.join(".git/refs/heads/main.lock"), "").unwrap();
+        let before = rev_parse(&clone, "HEAD").unwrap();
+        assert!(update(&clone, "main", false).is_err());
+        assert_eq!(rev_parse(&clone, "HEAD").unwrap(), before);
+        assert!(!clone.join("b").exists());
+        assert!(git(&clone, &["status", "--porcelain"]).is_empty());
+    }
+
+    #[test]
+    fn fast_forward_keeps_unrelated_local_changes() {
+        let (origin, clone) = origin_and_clone();
+        commit(&origin, "b", "two");
+        std::fs::write(clone.join("a"), "mine").unwrap();
+        update(&clone, "main", false).unwrap();
+        assert!(clone.join("b").exists());
+        assert_eq!(std::fs::read_to_string(clone.join("a")).unwrap(), "mine");
     }
 
     #[test]
