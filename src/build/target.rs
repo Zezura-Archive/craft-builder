@@ -6,6 +6,9 @@ use crate::gitenv::GitEnv;
 use crate::report::{CARGO_TIMEOUT, Log};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
+use std::fs::{File, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -62,9 +65,10 @@ pub fn read_assets(build_dir: &Path, name: &str) -> Result<Vec<(String, Bytes)>>
         .into_iter()
         .map(|file| {
             let path = dir.join(&file);
-            ensure_regular_file(&path)?;
-            let data =
-                std::fs::read(&path).with_context(|| format!("can't read {}", path.display()))?;
+            let mut data = Vec::new();
+            open_regular_file(&path)?
+                .read_to_end(&mut data)
+                .with_context(|| format!("can't read {}", path.display()))?;
             Ok((file, data.into()))
         })
         .collect()
@@ -103,26 +107,43 @@ pub fn build_target(
 
     let file = format!("{name}{}", target.suffix);
     let out = target_dir.join(target.triple).join("release").join(&file);
-    ensure_regular_file(&out)?;
+    let mut binary = open_regular_file(&out)?;
     let dest_dir = cfg.build_dir.join(name);
     std::fs::create_dir_all(&dest_dir)?;
     let dest = dest_dir.join(asset_name(name, target));
-    std::fs::copy(&out, &dest)
+    copy_file(&mut binary, &dest)
         .with_context(|| format!("failed to copy {} to {}", out.display(), dest.display()))?;
     log.out(format_args!("Built: {}", dest.display()));
     Ok(())
 }
 
-/// Build code could leave a symlink to a local secret where the binary belongs.
-fn ensure_regular_file(path: &Path) -> Result<()> {
-    let meta = std::fs::symlink_metadata(path)
-        .with_context(|| format!("build succeeded but {} is unreadable", path.display()))?;
+/// Build code could leave a symlink to a local secret where the binary belongs. Opening without following
+/// links and checking the open handle, which is then the only thing read, leaves no gap to swap the file in.
+/// `O_NONBLOCK` keeps a FIFO from blocking the open.
+fn open_regular_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "build succeeded but {} is unreadable or a symlink",
+                path.display()
+            )
+        })?;
     ensure!(
-        meta.is_file(),
+        file.metadata()?.is_file(),
         "build succeeded but {} is not a regular file.",
         path.display()
     );
-    Ok(())
+    Ok(file)
+}
+
+/// Like `fs::copy` from an open file: contents and permissions.
+fn copy_file(src: &mut File, dest: &Path) -> std::io::Result<()> {
+    let mut out = File::create(dest)?;
+    std::io::copy(src, &mut out)?;
+    out.set_permissions(src.metadata()?.permissions())
 }
 
 /// The build runs untrusted build scripts: no token, and `cargo fetch` has already downloaded everything.
@@ -245,16 +266,34 @@ mod tests {
         let link = dir.join("link");
         std::fs::write(&file, "x").unwrap();
         std::os::unix::fs::symlink(&file, &link).unwrap();
-        let regular = ensure_regular_file(&file);
-        let linked = ensure_regular_file(&link).unwrap_err().to_string();
-        let missing = ensure_regular_file(&dir.join("none")).unwrap_err();
+        let regular = open_regular_file(&file);
+        let linked = open_regular_file(&link).unwrap_err().to_string();
+        let directory = open_regular_file(&dir).unwrap_err().to_string();
+        let missing = open_regular_file(&dir.join("none")).unwrap_err();
         std::fs::remove_dir_all(&dir).unwrap();
         regular.unwrap();
-        assert!(linked.contains("not a regular file"), "{linked}");
+        assert!(linked.contains("or a symlink"), "{linked}");
+        assert!(directory.contains("not a regular file"), "{directory}");
         assert!(
             format!("{missing:#}").contains("No such file"),
             "{missing:#}"
         );
+    }
+
+    #[test]
+    fn copy_keeps_contents_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("craft-builder-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dest) = (dir.join("src"), dir.join("dest"));
+        std::fs::write(&src, "elf").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+        copy_file(&mut open_regular_file(&src).unwrap(), &dest).unwrap();
+        let copied = (std::fs::read(&dest).unwrap(), dest.metadata().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(copied.0, b"elf");
+        assert_eq!(copied.1.permissions().mode() & 0o777, 0o755);
     }
 
     #[test]
