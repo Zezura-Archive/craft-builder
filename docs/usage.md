@@ -1,12 +1,6 @@
 # Usage
 
-Run `craft-builder --help` (or `nix run . -- --help`) for the options. `nix run` and the built package put the build tools on `PATH`; outside them, the same tools must already be on it (see `flake.nix`). `--clean` needs none of them.
-
-```bash
-nix run . -- --build --only filmcraft,effectcraft     # two repos, no release
-```
-
-Unselected apps (`--only`) aren't synced, built or released, but their existing clones and forks still serve the selected repos' git dependencies.
+The options are in `craft-builder --help` (or `nix run . -- --help`). `nix run` and the built package put the build tools on `PATH`; outside them, the same tools must already be on it (see `flake.nix`). `--clean` needs none of them.
 
 ## Config file
 
@@ -24,14 +18,14 @@ clone_dir = "~/repos/craft-apps/"    # where repos are cloned; created if missin
 
 ## Environment variables
 
-Empty values count as unset, except where noted.
+Empty values count as unset, except where noted. A value that isn't valid UTF-8 is an error.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `CARGO_TARGET_DIR` | `~/.cache/craft-forks/target` | Cargo target dir shared by all repos. |
+| `CARGO_TARGET_DIR` | `~/.cache/craft-forks/target` | Cargo target dir shared by all repos. See [Cleanup](#cleanup). |
 | `RUSTC_WRAPPER` | `sccache` | Compiler wrapper. Set it empty for none. |
 | `SCCACHE_CACHE_SIZE` | `30G` | sccache's cache size limit. |
-| `SCCACHE_DIR` | `$XDG_CACHE_HOME/sccache`, else `~/.cache/sccache` | sccache cache. Also removed by `--clean`. |
+| `SCCACHE_DIR` | `~/.cache/craft-forks/sccache` | sccache cache, kept apart from sccache's global one. See [Cleanup](#cleanup). |
 | `CRAFT_FONTS_CACHE` | `~/.cache/craft-forks/craft-fonts` | craft-fonts checkout used by font-embedding builds. |
 | `XDG_CONFIG_HOME` | `~/.config` | Where the default [config file](#config-file) is looked for. |
 | `HOME` | none | Required. |
@@ -48,17 +42,23 @@ Each phase runs across all repos before the next starts. Libraries are cloned an
    - `<name>-linux-x86_64`
    - `<name>-windows-x86_64.exe`
 
-   A git dependency without a fork in `libraries` fails the build; add it there. Apps that embed craft-fonts also need `craft-fonts` in `libraries`.
-4. **Release** each built app owned by `fork_owner` and built for both targets, with tag `v<version>-forked`. An existing release for that tag is updated in place.
-5. **Cleanup**, with `--release` or the default: same as `--clean`.
+   An app must have a `Cargo.lock` tracked by git. The crates are downloaded first with the GitHub token (`cargo fetch --locked`), then cargo builds with `--offline --locked` and no token in its environment. A git dependency without a fork in `libraries` fails the build; add it there. Apps that embed craft-fonts also need `craft-fonts` in `libraries`.
+4. **Release** each built app owned by `fork_owner` and built for both targets, with tag `v<version>-forked`. A draft release, or one missing an asset, is repaired on the next run, and the tag is moved to the released commit.
+5. **Cleanup**, with `--release` or the default: see [Cleanup](#cleanup).
 
-A fork that has diverged from upstream, an archived fork, a clone that isn't on the default branch, or a local clone with diverged commits is reported as failed, not overwritten (`--force` overrides the divergence cases). Failures are listed at the end and the exit code is 1.
+A fork that has diverged from upstream, an archived fork, a clone that isn't on the default branch, or a local clone with diverged commits is reported as failed, not overwritten (`--force` overrides the divergence cases). An existing clone whose `origin` isn't the configured repo is also a failure. Failures are listed at the end and the exit code is 1.
 
-`--clean` removes `CARGO_TARGET_DIR` and `SCCACHE_DIR`. `clone_dir`, `build_dir` and `CRAFT_FONTS_CACHE` are kept.
+## Cleanup
+
+The cleanup after a release run removes only the default `~/.cache/craft-forks/target` and `~/.cache/craft-forks/sccache`. A directory set with `CARGO_TARGET_DIR` or `SCCACHE_DIR` may be shared with other projects, so it is skipped with a warning.
+
+`craft-builder --clean` removes both directories, and a set one only if it holds a `CACHEDIR.TAG` (cargo writes one in target dirs, so an sccache dir needs one added); otherwise delete it by hand. It accepts `--config`, so the config's `clone_dir` and `build_dir` are protected: `just clean` passes it.
+
+Neither removes a path inside or containing `clone_dir`, `build_dir` or `CRAFT_FONTS_CACHE`, nor a relative path, your home directory, the current directory, or their parents.
 
 ## Token
 
-The GitHub token is the first non-empty of `GH_TOKEN`, `GITHUB_TOKEN`, or the output of `gh auth token`. No SSH key is needed.
+The GitHub token is the first non-empty of `GH_TOKEN`, `GITHUB_TOKEN`, or the output of `gh auth token`. No SSH key is needed. Git and `cargo fetch` get it through a credential helper; builds never see it.
 
 ## Access checks
 
@@ -66,7 +66,7 @@ Before syncing (not for `--clean`), the tool checks the following and exits with
 
 - The token has the `repo`, `workflow` and `read:org` scopes. Skipped, with a warning, for fine-grained or app tokens.
 - You are the `fork_owner` user or an active member of the `fork_owner` org. If the org restricts OAuth app access, approve the app under the org's Settings, Third-party access.
-- You have write access to every fork in the config. Forks not owned by `fork_owner` are flagged as sync-only.
+- You have write access to every fork in the config. With `--release`, a warning lists forks not owned by `fork_owner`: they are synced but not released.
 
 Most scope problems are fixed with:
 
