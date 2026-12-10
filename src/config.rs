@@ -5,6 +5,7 @@ use crate::repo::validate_name;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -71,7 +72,7 @@ impl FileConfig {
         let file: Self = toml::from_str(&text)
             .map_err(|e| anyhow!("invalid config file {}: {e}", path.display()))?;
         let expand = |dir: Option<PathBuf>| dir.map(|d| expand_tilde(&d, home));
-        file.validate_repos()
+        file.validate_names()
             .map_err(|e| anyhow!("invalid config file {}: {e}", path.display()))?;
         Ok(Self {
             build_dir: expand(file.build_dir),
@@ -81,7 +82,10 @@ impl FileConfig {
         })
     }
 
-    fn validate_repos(&self) -> Result<()> {
+    fn validate_names(&self) -> Result<()> {
+        if let Some(owner) = &self.fork_owner {
+            validate_name(owner).map_err(|reason| anyhow!("fork_owner '{owner}': {reason}"))?;
+        }
         let mut seen = HashSet::new();
         for name in self.libraries.iter().chain(&self.apps) {
             validate_name(name).map_err(|reason| anyhow!("'{name}': {reason}"))?;
@@ -106,6 +110,7 @@ impl Config {
             .filter(|h| !h.is_empty())
             .map(PathBuf::from)
             .ok_or_else(|| anyhow!("HOME is not set."))?;
+        ensure_utf8_env(|k| std::env::var_os(k))?;
         let get = |k: &str| std::env::var(k).ok();
         let file = FileConfig::load(opts.config.as_deref(), &home, get)?;
         Ok(Self::from_lookup(opts, &file, &home, get))
@@ -195,6 +200,25 @@ impl Config {
         dirs.retain(|(_, dir)| dir.starts_with("/mnt"));
         dirs
     }
+}
+
+/// The variables `from_lookup` and `FileConfig::load` read; a non-UTF-8 value is an error, not "unset".
+const ENV_KEYS: [&str; 6] = [
+    "XDG_CONFIG_HOME",
+    "CARGO_TARGET_DIR",
+    "RUSTC_WRAPPER",
+    "CRAFT_FONTS_CACHE",
+    "SCCACHE_DIR",
+    "SCCACHE_CACHE_SIZE",
+];
+
+fn ensure_utf8_env(get: impl Fn(&str) -> Option<OsString>) -> Result<()> {
+    for key in ENV_KEYS {
+        if get(key).is_some_and(|v| v.to_str().is_none()) {
+            bail!("{key} is not valid UTF-8.");
+        }
+    }
+    Ok(())
 }
 
 fn writable_dir(dir: &Path, what: &str) -> Result<PathBuf> {
@@ -423,5 +447,26 @@ mod tests {
             config(&[("SCCACHE_DIR", "/s")]).sccache_dir,
             Path::new("/s")
         );
+    }
+
+    #[test]
+    fn non_utf8_env_value_is_an_error() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(vec![b'/', 0xff]);
+        let err = ensure_utf8_env(|k| (k == "SCCACHE_DIR").then(|| bad.clone()))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "SCCACHE_DIR is not valid UTF-8.");
+        assert!(ensure_utf8_env(|k| (k == "HOME").then(|| bad.clone())).is_ok());
+        assert!(ensure_utf8_env(|_| Some("/ok".into())).is_ok());
+    }
+
+    #[test]
+    fn unsafe_fork_owner_is_an_error() {
+        assert!(load_text("owner", "fork_owner = \"Acme-Co\"\napps = [\"a\"]\n").is_ok());
+        for bad in ["a/b", "..", "a b", "", "x?y"] {
+            let text = format!("fork_owner = \"{bad}\"\napps = [\"a\"]\n");
+            assert!(load_text("owner", &text).is_err(), "{bad}");
+        }
     }
 }
