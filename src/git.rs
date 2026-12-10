@@ -26,10 +26,10 @@ pub fn rewrite_url(url: &str) -> String {
 }
 
 /// libgit2 has no network timeouts by default, so a stalled fetch or clone would hang forever.
-/// Call once at startup, before any other git2 use.
+/// Call once at startup, while single-threaded and before any other git2 use.
 pub fn set_network_timeouts() -> Result<()> {
-    // SAFETY: these set libgit2 globals without synchronization. This runs first in `run` in
-    // `main.rs`, before any git2 call; the tokio workers already started never touch libgit2 here.
+    // SAFETY: these set libgit2 globals without synchronization. `main` calls this before it
+    // starts the tokio runtime, so no other thread exists yet.
     unsafe {
         git2::opts::set_server_connect_timeout_in_milliseconds(30_000)?;
         git2::opts::set_server_timeout_in_milliseconds(120_000)?;

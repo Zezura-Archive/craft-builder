@@ -20,6 +20,10 @@ use tokio::task::{JoinError, JoinSet};
 
 fn main() -> ExitCode {
     hide_environment();
+    if let Err(err) = git::set_network_timeouts() {
+        eprintln!("Error: {err:#}");
+        return ExitCode::FAILURE;
+    }
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(err) => {
@@ -53,7 +57,6 @@ fn hide_environment() {
 
 async fn run() -> Result<ExitCode> {
     report::exit_on_signal()?;
-    git::set_network_timeouts()?;
     let opts = Options::parse();
     let mut cfg = Config::from_env(&opts)?;
     if opts.mode == Mode::Clean {
