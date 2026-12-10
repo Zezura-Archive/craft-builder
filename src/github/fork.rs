@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use octocrab::Octocrab;
 use regex::Regex;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 
 #[derive(Debug, PartialEq, Eq)]
 enum MergeFailure {
@@ -17,9 +18,11 @@ fn classify_merge_failure(status: u16, message: &str) -> MergeFailure {
     if !matches!(status, 409 | 422) {
         return MergeFailure::Other;
     }
-    let workflow = Regex::new(r"refusing to allow.*without `?workflows?`? (scope|permission)")
-        .expect("valid regex");
-    if workflow.is_match(message) {
+    static WORKFLOW: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"refusing to allow.*without `?workflows?`? (scope|permission)")
+            .expect("valid regex")
+    });
+    if WORKFLOW.is_match(message) {
         MergeFailure::MissingWorkflowScope
     } else {
         MergeFailure::UpdateRef
