@@ -1,11 +1,14 @@
 //! Cargo git dependencies redirected to local clones or forks.
 
+use crate::git;
 use crate::gitenv::GitEnv;
 use crate::repo::RepoItem;
 use crate::report::{CARGO_TIMEOUT, Log};
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
+use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
@@ -30,7 +33,7 @@ pub fn setup_rewrites(
     for item in items {
         let upstream = item.upstream();
         let clone = item.dest(dest_dir);
-        if clone.join(".git").is_dir() {
+        if is_trusted_clone(item, &clone, log) {
             log.out(format!(
                 "Fetching git dependencies on {upstream} from {}.",
                 clone.display()
@@ -54,9 +57,32 @@ pub fn setup_rewrites(
     sources
 }
 
+/// A clone is a source only if its origin is the configured repo; `--only` skips the clone phase's check for unselected items.
+fn is_trusted_clone(item: &RepoItem, clone: &Path, log: &mut Log) -> bool {
+    if !clone.join(".git").is_dir() {
+        return false;
+    }
+    match git::ensure_origin(clone, &item.repo) {
+        Ok(()) => true,
+        Err(err) => {
+            log.err(format!(
+                "WARNING: not using {} for git dependencies: {err:#}",
+                clone.display()
+            ));
+            false
+        }
+    }
+}
+
 /// Ensures the commits pinned in `dir/Cargo.lock` exist in their redirected clones, fetching missing ones.
 /// Errors if there is no tracked `Cargo.lock` or a git dependency would come from upstream.
-pub fn prepare_git_deps(sources: &Sources, dir: &Path, env: &GitEnv, log: &mut Log) -> Result<()> {
+/// Returns whether some git dependency comes from a fork on GitHub, which is what makes [`fetch_dependencies`] need the token.
+pub fn prepare_git_deps(
+    sources: &Sources,
+    dir: &Path,
+    env: &GitEnv,
+    log: &mut Log,
+) -> Result<bool> {
     let lock = dir.join("Cargo.lock");
     ensure!(
         lock.is_file() && crate::git::is_tracked(dir, "Cargo.lock")?,
@@ -67,9 +93,10 @@ pub fn prepare_git_deps(sources: &Sources, dir: &Path, env: &GitEnv, log: &mut L
         .with_context(|| format!("failed to read {}", lock.display()))?;
 
     let mut seen = HashSet::new();
+    let mut from_forks = false;
     let mut unredirected: Vec<String> = Vec::new();
     let mut missing: Vec<(PathBuf, Vec<String>)> = Vec::new();
-    for (upstream, sha) in text.lines().filter_map(parse_git_source) {
+    for (upstream, sha) in git_sources(&text)? {
         if !seen.insert((upstream.clone(), sha.clone())) {
             continue;
         }
@@ -81,7 +108,9 @@ pub fn prepare_git_deps(sources: &Sources, dir: &Path, env: &GitEnv, log: &mut L
                 Some((_, shas)) => shas.push(sha),
                 None => missing.push((clone.clone(), vec![sha])),
             }
-        } else if !sources.fork.contains_key(&upstream) && !unredirected.contains(&upstream) {
+        } else if sources.fork.contains_key(&upstream) {
+            from_forks = true;
+        } else if !unredirected.contains(&upstream) {
             unredirected.push(upstream);
         }
     }
@@ -100,39 +129,81 @@ pub fn prepare_git_deps(sources: &Sources, dir: &Path, env: &GitEnv, log: &mut L
         let refs: Vec<&str> = shas.iter().map(String::as_str).collect();
         crate::git::fetch_cli(&clone, &refs, env, log)?;
     }
-    Ok(())
+    Ok(from_forks)
 }
 
-/// Downloads every crate `dir/Cargo.lock` pins, with the GitHub token. `cargo fetch` runs no build code,
-/// so the builds can then run `--offline` without credentials.
-pub fn fetch_dependencies(dir: &Path, env: &GitEnv, log: &mut Log) -> Result<()> {
-    let status = log
-        .run_with_timeout(&mut fetch_command(dir, env), CARGO_TIMEOUT)
-        .context("failed to run cargo fetch")?;
+/// Downloads every crate `dir/Cargo.lock` pins, so the builds can run `--offline` without credentials.
+/// `cargo fetch` runs no build scripts, but cargo and rustup take `.cargo/config.toml` and `rust-toolchain.toml`
+/// from the current directory, and those can name programs to run. So it runs from an empty directory, not `dir`,
+/// and gets the token only when some git dependency comes from a fork (`from_forks`).
+pub fn fetch_dependencies(dir: &Path, env: &GitEnv, from_forks: bool, log: &mut Log) -> Result<()> {
+    let cwd = std::env::temp_dir().join(format!("craft-builder-fetch-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&cwd)
+        .with_context(|| {
+            format!(
+                "failed to create {}; remove it if it is stale",
+                cwd.display()
+            )
+        })?;
+    let mut cmd = fetch_command(&dir.join("Cargo.toml"), &cwd, env, from_forks);
+    let result = log.run_with_timeout(&mut cmd, CARGO_TIMEOUT);
+    let _ = std::fs::remove_dir_all(&cwd);
+    let status = result.context("failed to run cargo fetch")?;
     ensure!(status.success(), "cargo fetch failed ({status})");
     Ok(())
 }
 
-fn fetch_command(dir: &Path, env: &GitEnv) -> Command {
+fn fetch_command(manifest: &Path, cwd: &Path, env: &GitEnv, with_token: bool) -> Command {
     let mut cmd = Command::new("cargo");
-    cmd.args(["fetch", "--locked"]).current_dir(dir);
-    env.apply(&mut cmd);
+    cmd.args(["fetch", "--locked", "--manifest-path"])
+        .arg(manifest)
+        .current_dir(cwd);
+    if with_token {
+        env.apply(&mut cmd);
+    } else {
+        env.apply_cargo(&mut cmd);
+    }
     cmd
 }
 
+#[derive(Deserialize)]
+struct Lockfile {
+    #[serde(default)]
+    package: Vec<LockedPackage>,
+}
+
+#[derive(Deserialize)]
+struct LockedPackage {
+    source: Option<String>,
+}
+
+/// `(upstream, sha)` of every git source in a `Cargo.lock`. The lock is parsed as TOML, as cargo does,
+/// so no spelling of a source can hide it.
+fn git_sources(lock: &str) -> Result<Vec<(String, String)>> {
+    let lock: Lockfile = toml::from_str(lock).context("failed to parse Cargo.lock")?;
+    lock.package
+        .iter()
+        .filter_map(|p| p.source.as_deref()?.strip_prefix("git+"))
+        .map(parse_git_source)
+        .collect()
+}
+
 /// A GitHub URL gives `owner/name`; any other URL is returned whole.
-fn parse_git_source(line: &str) -> Option<(String, String)> {
-    static RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"^source = "git\+([^?#"]+)(\?[^#]*)?#([0-9a-f]{40})"$"#).unwrap()
-    });
+fn parse_git_source(source: &str) -> Result<(String, String)> {
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^([^?#]+)(\?[^#]*)?#([0-9a-f]{40})$").unwrap());
     static GITHUB: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^https://github\.com/([^/]+/.+)$").unwrap());
-    let caps = RE.captures(line)?;
+    let caps = RE
+        .captures(source)
+        .with_context(|| format!("Cargo.lock has an unrecognised git source: git+{source}"))?;
     let url = caps[1].strip_suffix(".git").unwrap_or(&caps[1]);
     let upstream = GITHUB
         .captures(url)
         .map_or(url, |c| c.get(1).unwrap().as_str());
-    Some((upstream.to_owned(), caps[3].to_owned()))
+    Ok((upstream.to_owned(), caps[3].to_owned()))
 }
 
 #[cfg(test)]
@@ -143,30 +214,62 @@ mod tests {
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
-    fn parse(line: &str) -> Option<(String, String)> {
-        parse_git_source(line)
+    fn lock_of(source_lines: &[&str]) -> String {
+        let package = "\n[[package]]\nname = \"x\"\nversion = \"1.0.0\"\n";
+        let packages: String = source_lines
+            .iter()
+            .map(|l| format!("{package}{l}\n"))
+            .collect();
+        format!("version = 4\n{packages}")
+    }
+
+    fn lock(source_line: &str) -> String {
+        lock_of(&[source_line])
+    }
+
+    fn parse(source_line: &str) -> Result<Vec<(String, String)>> {
+        git_sources(&lock(source_line))
     }
 
     #[test]
     fn parses_source_lines_and_strips_dot_git() {
-        let want = Some(("o/r".to_owned(), SHA.to_owned()));
-        for url in ["o/r", "o/r.git"] {
+        let want = vec![("o/r".to_owned(), SHA.to_owned())];
+        for url in ["o/r", "o/r.git", "o/r?branch=main"] {
             let line = format!(r#"source = "git+https://github.com/{url}#{SHA}""#);
-            assert_eq!(parse(&line), want, "{url}");
+            assert_eq!(parse(&line).unwrap(), want, "{url}");
         }
-        let line = format!(r#"source = "git+https://github.com/o/r?branch=main#{SHA}""#);
-        assert_eq!(parse(&line), want);
     }
 
     #[test]
-    fn ignores_other_lines() {
+    fn toml_spellings_of_a_source_are_found() {
+        let want = vec![("o/r".to_owned(), SHA.to_owned())];
+        let url = format!("git+https://github.com/o/r#{SHA}");
         for line in [
-            r#"source = "registry+https://github.com/rust-lang/crates.io-index""#,
-            r#"source = "git+https://github.com/o/r#0123""#,
-            r#" source = "git+https://github.com/o/r#0123456789abcdef0123456789abcdef01234567""#,
-            "",
+            format!("source = '{url}'"),
+            format!("source   =   \"{url}\"   # pinned"),
+            format!("source = \"git+https://github.com/o/\\u0072#{SHA}\""),
+            format!("\"source\" = \"{url}\""),
         ] {
-            assert_eq!(parse(line), None, "{line}");
+            assert_eq!(parse(&line).unwrap(), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn ignores_other_sources() {
+        let registry = r#"source = "registry+https://github.com/rust-lang/crates.io-index""#;
+        assert_eq!(parse(registry).unwrap(), []);
+        assert_eq!(git_sources("version = 4\n").unwrap(), []);
+    }
+
+    #[test]
+    fn malformed_lock_or_git_source_is_an_error() {
+        assert!(git_sources("[[package").is_err());
+        for line in [
+            r#"source = "git+https://github.com/o/r#0123""#,
+            r#"source = "git+https://github.com/o/r""#,
+        ] {
+            let err = parse(line).unwrap_err().to_string();
+            assert!(err.contains("unrecognised git source"), "{err}");
         }
     }
 
@@ -174,8 +277,8 @@ mod tests {
     fn non_github_urls_are_kept_whole() {
         let line = format!(r#"source = "git+https://gitlab.com/o/r.git?rev=x#{SHA}""#);
         assert_eq!(
-            parse(&line),
-            Some(("https://gitlab.com/o/r".to_owned(), SHA.to_owned()))
+            parse(&line).unwrap(),
+            [("https://gitlab.com/o/r".to_owned(), SHA.to_owned())]
         );
     }
 
@@ -197,12 +300,38 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn fetch_command_is_locked_and_carries_the_token() {
-        let cmd = fetch_command(Path::new("."), &env());
-        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["fetch", "--locked"]);
+    fn token_of(cmd: &Command) -> Option<&std::ffi::OsStr> {
         let token = cmd.get_envs().find(|(k, _)| *k == "CRAFT_BUILDER_GH_TOKEN");
-        assert_eq!(token.and_then(|(_, v)| v), Some("tok".as_ref()));
+        token.and_then(|(_, v)| v)
+    }
+
+    #[test]
+    fn fetch_runs_outside_the_clone_on_its_manifest() {
+        let (clone, cwd) = (Path::new("/clone"), Path::new("/neutral"));
+        let cmd = fetch_command(&clone.join("Cargo.toml"), cwd, &env(), false);
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            ["fetch", "--locked", "--manifest-path", "/clone/Cargo.toml"]
+        );
+        assert_eq!(cmd.get_current_dir(), Some(cwd));
+    }
+
+    #[test]
+    fn fetch_carries_the_token_only_for_fork_redirects() {
+        let manifest = Path::new("/clone/Cargo.toml");
+        let without = fetch_command(manifest, Path::new("/n"), &env(), false);
+        crate::gitenv::assert_no_token(&without);
+        let with = fetch_command(manifest, Path::new("/n"), &env(), true);
+        assert_eq!(token_of(&with), Some("tok".as_ref()));
+    }
+
+    #[test]
+    fn fetch_dependencies_removes_its_directory() {
+        let dir = temp_dir("fetch");
+        let cwd = std::env::temp_dir().join(format!("craft-builder-fetch-{}", std::process::id()));
+        // No Cargo.toml: cargo fails, which is fine; only the cleanup is checked.
+        let _ = fetch_dependencies(&dir, &env(), false, &mut Log::buffered());
+        assert!(!cwd.exists());
     }
 
     /// A git repo at `dir` that tracks `Cargo.lock` with `lock` as its content.
@@ -232,7 +361,7 @@ mod tests {
         let dir = temp_dir("unredirected");
         let github = format!(r#"source = "git+https://github.com/o/r#{SHA}""#);
         let gitlab = format!(r#"source = "git+https://gitlab.com/o/x#{SHA}""#);
-        repo_with_lock(&dir, &format!("{github}\n{github}\n{gitlab}\n"));
+        repo_with_lock(&dir, &lock_of(&[&github, &github, &gitlab]));
         let err = prepare_git_deps(&Sources::default(), &dir, &env(), &mut Log::buffered())
             .unwrap_err()
             .to_string();
@@ -247,12 +376,72 @@ mod tests {
         let dir = temp_dir("fork");
         repo_with_lock(
             &dir,
-            &format!(r#"source = "git+https://github.com/o/r#{SHA}""#),
+            &lock(&format!(r#"source = "git+https://github.com/o/r#{SHA}""#)),
         );
         let mut sources = Sources::default();
         sources.fork.insert("o/r".into(), "me/r".into());
         let mut log = Log::buffered();
-        prepare_git_deps(&sources, &dir, &env(), &mut log).unwrap();
+        assert!(prepare_git_deps(&sources, &dir, &env(), &mut log).unwrap());
         assert_eq!(log.into_buffer(), "");
+    }
+
+    #[test]
+    fn registry_only_lock_needs_no_token() {
+        let dir = temp_dir("registry");
+        repo_with_lock(
+            &dir,
+            &lock(r#"source = "registry+https://example.com/index""#),
+        );
+        let mut sources = Sources::default();
+        sources.fork.insert("o/r".into(), "me/r".into());
+        let log = &mut Log::buffered();
+        assert!(!prepare_git_deps(&sources, &dir, &env(), log).unwrap());
+    }
+
+    #[test]
+    fn single_quoted_upstream_source_is_still_an_error() {
+        let dir = temp_dir("quoted");
+        repo_with_lock(
+            &dir,
+            &lock(&format!("source =  'git+https://github.com/o/r#{SHA}' # c")),
+        );
+        let err = prepare_git_deps(&Sources::default(), &dir, &env(), &mut Log::buffered())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("would come from upstream: o/r"), "{err}");
+    }
+
+    fn item(repo: &str) -> RepoItem {
+        RepoItem {
+            repo: repo.into(),
+            is_fork: false,
+            archived: false,
+            permission: "WRITE".into(),
+            branch: "main".into(),
+            parent: String::new(),
+            kind: crate::repo::RepoKind::Library,
+        }
+    }
+
+    #[test]
+    fn clone_with_a_foreign_origin_is_not_a_source() {
+        let dest = temp_dir("origin");
+        for (name, origin) in [
+            ("good", "https://github.com/me/good"),
+            ("bad", "https://example.com/x/bad"),
+        ] {
+            let repo = git2::Repository::init(dest.join(name)).unwrap();
+            repo.remote("origin", origin).unwrap();
+        }
+        let items = [item("me/good"), item("me/bad")];
+        let mut env = env();
+        let mut log = Log::buffered();
+        let sources = setup_rewrites(&items, &dest, &mut env, &mut log);
+        assert_eq!(sources.local.keys().collect::<Vec<_>>(), ["me/good"]);
+        let log = log.into_buffer();
+        assert!(
+            log.contains("WARNING: not using") && log.contains("bad"),
+            "{log}"
+        );
     }
 }

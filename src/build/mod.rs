@@ -89,16 +89,19 @@ pub fn build_repo(
         }
     }
 
-    if let Err(err) = deps::prepare_git_deps(sources, &dir, &env, log) {
-        log.err(format!("Error: {err:#}"));
-        log.err(format!(
-            "WARNING: failed to prepare the git dependencies {repo} pins; not building it."
-        ));
-        fail(&mut out, "git dependencies");
-        return out;
-    }
+    let from_forks = match deps::prepare_git_deps(sources, &dir, &env, log) {
+        Ok(from_forks) => from_forks,
+        Err(err) => {
+            log.err(format!("Error: {err:#}"));
+            log.err(format!(
+                "WARNING: failed to prepare the git dependencies {repo} pins; not building it."
+            ));
+            fail(&mut out, "git dependencies");
+            return out;
+        }
+    };
 
-    if let Err(err) = deps::fetch_dependencies(&dir, &env, log) {
+    if let Err(err) = deps::fetch_dependencies(&dir, &env, from_forks, log) {
         log.err(format!("Error: {err:#}"));
         log.err(format!(
             "WARNING: failed to fetch the dependencies of {repo}; not building it."

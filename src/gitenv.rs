@@ -1,7 +1,7 @@
 //! Environment for child processes (git, cargo), applied per `Command`.
 //!
-//! The process environment is never mutated. Only git and `cargo fetch` get the GitHub token;
-//! cargo builds run untrusted build scripts and proc macros, so they get none.
+//! The process environment is never mutated. Only git, and `cargo fetch` when a git dependency comes
+//! from a fork, get the GitHub token; cargo builds run untrusted build scripts and proc macros, so they get none.
 
 use crate::config::Config;
 use std::fmt;

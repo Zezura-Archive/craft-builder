@@ -42,7 +42,7 @@ Each phase runs across all repos before the next starts. Libraries are cloned an
    - `<name>-linux-x86_64`
    - `<name>-windows-x86_64.exe`
 
-   An app must have a `Cargo.lock` tracked by git. The crates are downloaded first with the GitHub token (`cargo fetch --locked`), then cargo builds with `--offline --locked` and no token in its environment. A git dependency without a fork in `libraries` fails the build; add it there. Apps that embed craft-fonts also need `craft-fonts` in `libraries`.
+   An app must have a `Cargo.lock` tracked by git. The crates are downloaded first (`cargo fetch --locked`, run from an empty directory so the repo's `.cargo/config.toml` and `rust-toolchain.toml` aren't used), with the GitHub token only if a git dependency comes from a fork. Then cargo builds with `--offline --locked` and no token in its environment. A git dependency is found by parsing `Cargo.lock`; a clone whose `origin` isn't the configured repo is never used as a dependency source. A git dependency without a fork in `libraries` fails the build; add it there. Apps that embed craft-fonts also need `craft-fonts` in `libraries`.
 4. **Release** each built app owned by `fork_owner` and built for both targets, with tag `v<version>-forked`. A draft release, or one missing an asset, is repaired on the next run, and the tag is moved to the released commit.
 5. **Cleanup**, with `--release` or the default: see [Cleanup](#cleanup).
 
@@ -58,7 +58,7 @@ Neither removes a path inside or containing `clone_dir`, `build_dir` or `CRAFT_F
 
 ## Token
 
-The GitHub token is the first non-empty of `GH_TOKEN`, `GITHUB_TOKEN`, or the output of `gh auth token`. No SSH key is needed. Git and `cargo fetch` get it through a credential helper; builds never see it.
+The GitHub token is the first non-empty of `GH_TOKEN`, `GITHUB_TOKEN`, or the output of `gh auth token`. No SSH key is needed. Git, and `cargo fetch` when a git dependency comes from a fork, get it through a credential helper; builds never see it. If the token comes from `GH_TOKEN` or `GITHUB_TOKEN`, craft-builder also makes its own process non-dumpable so a build can't read it from `/proc`.
 
 ## Access checks
 
