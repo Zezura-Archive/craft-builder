@@ -129,18 +129,25 @@ fn stop_sccache_server(cfg: &Config) {
     }
     let mut cmd = Command::new(wrapper);
     gitenv::apply_sccache(&mut cmd, cfg);
-    let stopped = cmd
-        .arg("--stop-server")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    match stopped {
-        Ok(status) if status.success() => {}
-        Ok(status) => eprintln!(
-            "WARNING: `{wrapper} --stop-server` failed ({status}); no server may be running, or it may still use the cache."
-        ),
+    match cmd.arg("--stop-server").stdin(Stdio::null()).output() {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !is_no_server(&stderr) {
+                eprintln!(
+                    "WARNING: `{wrapper} --stop-server` failed ({}): {}; it may still use the cache.",
+                    out.status,
+                    stderr.trim()
+                );
+            }
+        }
         Err(err) => eprintln!("WARNING: can't run `{wrapper} --stop-server`: {err}"),
     }
+}
+
+/// Whether sccache's `--stop-server` error says there was no server to stop, which is no problem.
+fn is_no_server(stderr: &str) -> bool {
+    stderr.contains("couldn't connect to server")
 }
 
 /// True unless the plan was refused or the removal failed.
@@ -192,6 +199,15 @@ mod tests {
     use super::*;
 
     const CWD: &str = "/nowhere/cwd";
+
+    #[test]
+    fn only_a_missing_server_is_not_a_stop_failure() {
+        let no_server = "Stopping sccache server...\nsccache: error: couldn't connect to server\nsccache: caused by: Connection refused (os error 111)\n";
+        assert!(is_no_server(no_server));
+        assert!(!is_no_server(
+            "sccache: error: Failed to stop server: timed out\n"
+        ));
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("craft-builder-{name}-{}", std::process::id()));
