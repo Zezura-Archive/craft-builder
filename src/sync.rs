@@ -5,7 +5,7 @@ use crate::git;
 use crate::github::fork::sync_fork;
 use crate::repo::RepoItem;
 use crate::report::Log;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use std::path::Path;
 use tokio::task::block_in_place;
 
@@ -72,10 +72,7 @@ fn clone_atomically(item: &RepoItem, dest: &Path, token: &str, log: &mut Log) ->
         .to_owned();
     name.push(".partial");
     let partial = dest.with_file_name(name);
-    if partial.exists() {
-        std::fs::remove_dir_all(&partial)
-            .with_context(|| format!("failed to remove stale {}", partial.display()))?;
-    }
+    remove_stale_partial(&partial)?;
     if let Err(err) = git::clone_repo(item, &partial, token) {
         if let Err(cleanup) = std::fs::remove_dir_all(&partial) {
             log.err(format!(
@@ -87,6 +84,20 @@ fn clone_atomically(item: &RepoItem, dest: &Path, token: &str, log: &mut Log) ->
     }
     std::fs::rename(&partial, dest)
         .with_context(|| format!("failed to move {} into place", partial.display()))
+}
+
+/// Removes what a failed earlier run left at `partial`; anything that isn't a partial clone is not ours to delete.
+fn remove_stale_partial(partial: &Path) -> Result<()> {
+    if partial.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    ensure!(
+        !partial.is_symlink() && partial.join(".git").exists(),
+        "{} exists and is not a partial clone; remove it and run again.",
+        partial.display()
+    );
+    std::fs::remove_dir_all(partial)
+        .with_context(|| format!("failed to remove stale {}", partial.display()))
 }
 
 /// An existing clone must have `item.repo` as origin; syncing (especially `--force`) would otherwise rewrite someone else's repo.
@@ -133,4 +144,31 @@ pub async fn sync_repo(ctx: &Ctx, item: &RepoItem, log: &mut Log) -> Result<(), 
     }
     log.out(format!("Up to date: {} ({branch})", dest.display()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_partial_clone_is_removed() {
+        let root = std::env::temp_dir().join(format!("craft-builder-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (clone, other, missing) = (root.join("a"), root.join("b"), root.join("c"));
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("notes.txt"), "x").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+
+        remove_stale_partial(&clone).unwrap();
+        remove_stale_partial(&missing).unwrap();
+        let errors = [&other, &link].map(|p| remove_stale_partial(p).unwrap_err().to_string());
+        let survived = (!clone.exists(), other.join("notes.txt").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(survived, (true, true));
+        for err in errors {
+            assert!(err.contains("is not a partial clone"), "{err}");
+        }
+    }
 }
