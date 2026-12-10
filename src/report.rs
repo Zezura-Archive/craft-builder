@@ -117,7 +117,7 @@ impl Log {
 }
 
 /// Waits for `child`; after `limit` kills it and fails with `TimedOut`.
-fn wait(child: &mut Child, limit: Option<Duration>) -> io::Result<ExitStatus> {
+pub fn wait(child: &mut Child, limit: Option<Duration>) -> io::Result<ExitStatus> {
     let Some(limit) = limit else {
         return child.wait();
     };

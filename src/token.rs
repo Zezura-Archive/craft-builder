@@ -1,7 +1,12 @@
 //! GitHub token lookup (GH_TOKEN, GITHUB_TOKEN, then `gh auth token`).
 
+use crate::report::wait;
 use anyhow::{Result, anyhow};
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+const GH_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn resolve() -> Result<String> {
     from_env(|k| std::env::var(k).ok())
@@ -22,12 +27,19 @@ pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Option<String> {
 }
 
 fn from_gh_cli() -> Option<String> {
-    let out = Command::new("gh")
+    let mut child = Command::new("gh")
         .args(["auth", "token", "--hostname", "github.com"])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    let token = String::from_utf8(out.stdout).ok()?.trim().to_owned();
-    (out.status.success() && !token.is_empty()).then_some(token)
+    // A token is far smaller than the pipe buffer, so waiting before reading cannot block.
+    let status = wait(&mut child, Some(GH_TIMEOUT)).ok()?;
+    let mut token = String::new();
+    child.stdout?.read_to_string(&mut token).ok()?;
+    let token = token.trim().to_owned();
+    (status.success() && !token.is_empty()).then_some(token)
 }
 
 #[cfg(test)]
