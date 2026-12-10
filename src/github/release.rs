@@ -7,7 +7,7 @@ use crate::git::rev_parse;
 use crate::gitenv::GitEnv;
 use crate::repo::RepoItem;
 use crate::report::Log;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use octocrab::Octocrab;
 use serde_json::{Value, json};
@@ -43,8 +43,9 @@ fn is_not_found(err: &octocrab::Error) -> bool {
     matches!(err, octocrab::Error::GitHub { source, .. } if source.status_code.as_u16() == 404)
 }
 
-/// The release of `repo` tagged `tag`, draft or published; releases are listed newest first.
-async fn find_release(gh: &Octocrab, repo: &str, tag: &str) -> Result<Option<Value>> {
+/// Every release of `repo` tagged `tag`, draft or published, newest first.
+async fn find_releases(gh: &Octocrab, repo: &str, tag: &str) -> Result<Vec<Value>> {
+    let mut found = Vec::new();
     for page in 1..=MAX_RELEASES / RELEASES_PER_PAGE {
         let batch: Vec<Value> = gh
             .get(
@@ -53,16 +54,32 @@ async fn find_release(gh: &Octocrab, repo: &str, tag: &str) -> Result<Option<Val
             )
             .await?;
         let last = batch.len() < RELEASES_PER_PAGE;
-        if let Some(release) = batch.into_iter().find(|r| r["tag_name"] == tag) {
-            return Ok(Some(release));
-        }
+        found.extend(batch.into_iter().filter(|r| r["tag_name"] == tag));
         if last {
-            return Ok(None);
+            return Ok(found);
         }
     }
-    bail!(
+    ensure!(
+        !found.is_empty(),
         "{tag} is not among the newest {MAX_RELEASES} releases of {repo}; can't tell if it exists."
-    )
+    );
+    Ok(found)
+}
+
+/// The release to use out of those sharing a tag (newest first): the published one, else the newest draft.
+/// Also the ids of the other drafts, left by a create request that succeeded but was seen to fail.
+fn pick_release(mut releases: Vec<Value>) -> (Option<Value>, Vec<u64>) {
+    let keep = releases
+        .iter()
+        .position(|r| r["draft"] == false)
+        .or_else(|| (!releases.is_empty()).then_some(0));
+    let kept = keep.map(|i| releases.remove(i));
+    let extra_drafts = releases
+        .iter()
+        .filter(|r| r["draft"] == true)
+        .filter_map(|r| r["id"].as_u64())
+        .collect();
+    (kept, extra_drafts)
 }
 
 /// Commit sha the remote tag points at (annotated tags peeled), `None` if absent.
@@ -87,10 +104,8 @@ async fn remote_tag_commit(gh: &Octocrab, repo: &str, tag: &str) -> Result<Optio
     }
 }
 
-async fn delete_asset(gh: &Octocrab, repo: &str, id: u64) -> Result<()> {
-    let response = gh
-        ._delete(format!("/repos/{repo}/releases/assets/{id}"), None::<&()>)
-        .await?;
+async fn delete(gh: &Octocrab, route: String) -> Result<()> {
+    let response = gh._delete(route, None::<&()>).await?;
     octocrab::map_github_error(response).await?;
     Ok(())
 }
@@ -138,7 +153,11 @@ async fn upload_assets(
     for (name, data) in assets {
         for asset in existing.iter().filter(|a| a["name"] == name.as_str()) {
             let asset_id = asset["id"].as_u64().context("asset has no id")?;
-            delete_asset(gh, &item.repo, asset_id).await?;
+            delete(
+                gh,
+                format!("/repos/{}/releases/assets/{asset_id}", item.repo),
+            )
+            .await?;
         }
         releases
             .releases()
@@ -224,7 +243,15 @@ pub async fn release_repo(
     .context("reading the local repo panicked")??;
 
     let tag = format!("v{version}-forked");
-    let release = find_release(gh, repo, &tag).await?;
+    let (release, duplicate_drafts) = pick_release(find_releases(gh, repo, &tag).await?);
+    for id in duplicate_drafts {
+        log.out(format_args!(
+            "Deleting duplicate draft release {id} of {tag}..."
+        ));
+        delete(gh, format!("/repos/{repo}/releases/{id}"))
+            .await
+            .with_context(|| format!("failed to delete the duplicate draft release {id}"))?;
+    }
     let tag_sha = remote_tag_commit(gh, repo, &tag).await?;
     let notes = release_notes(name, &version, branch, &sha);
     let title = format!("{name} {tag}");
@@ -295,6 +322,38 @@ mod tests {
             .map(|(name, state)| json!({ "name": name, "state": state, "id": 1 }))
             .collect();
         json!({ "id": 7, "draft": draft, "assets": assets })
+    }
+
+    fn tagged(id: u64, draft: bool) -> Value {
+        json!({ "id": id, "draft": draft, "tag_name": "v1-forked" })
+    }
+
+    fn picked(releases: &[Value]) -> (Option<u64>, Vec<u64>) {
+        let (kept, extra) = pick_release(releases.to_vec());
+        (kept.map(|r| r["id"].as_u64().unwrap()), extra)
+    }
+
+    #[test]
+    fn no_release_picks_nothing() {
+        assert_eq!(picked(&[]), (None, vec![]));
+    }
+
+    #[test]
+    fn a_single_release_is_kept_whether_draft_or_published() {
+        assert_eq!(picked(&[tagged(1, true)]), (Some(1), vec![]));
+        assert_eq!(picked(&[tagged(1, false)]), (Some(1), vec![]));
+    }
+
+    #[test]
+    fn the_newest_draft_is_kept_and_older_ones_deleted() {
+        let drafts = [tagged(3, true), tagged(2, true), tagged(1, true)];
+        assert_eq!(picked(&drafts), (Some(3), vec![2, 1]));
+    }
+
+    #[test]
+    fn the_published_release_wins_over_newer_drafts() {
+        let all = [tagged(4, true), tagged(3, false), tagged(2, true)];
+        assert_eq!(picked(&all), (Some(3), vec![4, 2]));
     }
 
     fn plan_for(release: Option<&Value>, tag_sha: Option<&str>) -> Action {
