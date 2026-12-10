@@ -1,5 +1,6 @@
 //! One cargo build for one target.
 
+use super::create_private_dir;
 use super::kind::{BuildKind, RepoBuild};
 use crate::config::Config;
 use crate::gitenv::GitEnv;
@@ -7,9 +8,9 @@ use crate::report::{CARGO_TIMEOUT, Log};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// A build target and how to invoke cargo for it.
@@ -58,20 +59,56 @@ pub fn asset_names(name: &str) -> [String; 2] {
     [asset_name(name, &LINUX), asset_name(name, &WINDOWS)]
 }
 
-/// Reads an app's asset files from `build_dir`; call right after its build, before another repo's build can touch them.
-pub fn read_assets(build_dir: &Path, name: &str) -> Result<Vec<(String, Bytes)>> {
-    let dir = build_dir.join(name);
-    asset_names(name)
-        .into_iter()
-        .map(|file| {
-            let path = dir.join(&file);
-            let mut data = Vec::new();
-            open_regular_file(&path)?
-                .read_to_end(&mut data)
-                .with_context(|| format!("can't read {}", path.display()))?;
-            Ok((file, data.into()))
-        })
-        .collect()
+/// A staged asset: its file name and the open, already unlinked copy.
+pub type Asset = (String, File);
+
+/// Built assets kept on disk, not in memory, until their release uploads them. Its directory is removed on drop.
+pub struct Staging(PathBuf);
+
+impl Staging {
+    /// A new private `staging-<pid>` directory under `cache_root`.
+    pub fn create(cache_root: &Path) -> Result<Self> {
+        create_private_dir(cache_root, &format!("staging-{}", std::process::id())).map(Self)
+    }
+
+    /// Copies an app's asset files from `build_dir`; call right after its build, before another repo's build can touch them.
+    /// Each copy is unlinked at once and kept open: later builds run code as this user, and can't reach it by path.
+    pub fn stage(&self, build_dir: &Path, name: &str) -> Result<Vec<Asset>> {
+        asset_names(name)
+            .into_iter()
+            .map(|file| {
+                let src = build_dir.join(name).join(&file);
+                let mut original = open_regular_file(&src)?;
+                let staged = self.0.join(&file);
+                let mut copy = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&staged)
+                    .with_context(|| format!("failed to create {}", staged.display()))?;
+                std::io::copy(&mut original, &mut copy).with_context(|| {
+                    format!("can't copy {} to {}", src.display(), staged.display())
+                })?;
+                std::fs::remove_file(&staged)?;
+                Ok((file, copy))
+            })
+            .collect()
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Reads a staged asset whole.
+pub fn read_staged(mut file: &File) -> std::io::Result<Bytes> {
+    let mut data = Vec::new();
+    file.seek(SeekFrom::Start(0))?;
+    file.read_to_end(&mut data)?;
+    Ok(data.into())
 }
 
 /// Builds `dir` for `target`; for `Bin` repos copies the binary to `build_dir/<name>/` as [`asset_name`].
@@ -233,28 +270,56 @@ mod tests {
     }
 
     #[test]
-    fn reads_only_regular_asset_files() {
+    fn stages_only_regular_asset_files() {
         let dir = std::env::temp_dir().join(format!("craft-builder-assets-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let app = dir.join("app");
+        let app = dir.join("build").join("app");
         std::fs::create_dir_all(&app).unwrap();
+        let staging = Staging::create(&dir.join("cache")).unwrap();
         std::fs::write(app.join("app-linux-x86_64"), "elf").unwrap();
-        let missing = read_assets(&dir, "app").is_err();
+        let missing = staging.stage(&dir.join("build"), "app").is_err();
         std::fs::write(dir.join("secret"), "s").unwrap();
         std::os::unix::fs::symlink(dir.join("secret"), app.join("app-windows-x86_64.exe")).unwrap();
-        let linked = read_assets(&dir, "app").is_err();
+        let linked = staging.stage(&dir.join("build"), "app").is_err();
         std::fs::remove_file(app.join("app-windows-x86_64.exe")).unwrap();
         std::fs::write(app.join("app-windows-x86_64.exe"), "pe").unwrap();
-        let assets = read_assets(&dir, "app");
+        let assets = staging.stage(&dir.join("build"), "app").unwrap();
+
+        // Rebuilding the originals can't change what was staged, and no staged path is left to change.
+        std::fs::write(app.join("app-linux-x86_64"), "other").unwrap();
+        let read: Vec<_> = assets
+            .iter()
+            .map(|(name, file)| (name.clone(), read_staged(file).unwrap()))
+            .collect();
+        let left = staging.0.read_dir().unwrap().count();
+        let root = staging.0.clone();
+        drop(staging);
+        let removed = !root.exists();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(missing && linked);
+        assert!(missing && linked && removed);
+        assert_eq!(left, 0);
         assert_eq!(
-            assets.unwrap(),
+            read,
             [
                 ("app-linux-x86_64".to_owned(), Bytes::from("elf")),
                 ("app-windows-x86_64.exe".to_owned(), Bytes::from("pe"))
             ]
         );
+    }
+
+    #[test]
+    fn staging_directory_is_private_and_fail_if_exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let cache =
+            std::env::temp_dir().join(format!("craft-builder-staging-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let staging = Staging::create(&cache).unwrap();
+        let mode = staging.0.metadata().unwrap().permissions().mode() & 0o777;
+        let again = Staging::create(&cache).is_err();
+        drop(staging);
+        std::fs::remove_dir_all(&cache).unwrap();
+        assert_eq!(mode, 0o700);
+        assert!(again);
     }
 
     #[test]

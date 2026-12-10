@@ -1,6 +1,5 @@
 use anyhow::Result;
-use bytes::Bytes;
-use craft_builder::build::target;
+use craft_builder::build::target::{Asset, Staging};
 use craft_builder::build::{self, deps};
 use craft_builder::clean::Trigger;
 use craft_builder::cli::{Mode, Options};
@@ -230,6 +229,22 @@ async fn build_phase(
     }
     let sources = deps::setup_rewrites(all_items, &ctx.cfg.dest_dir, env, &mut log);
 
+    let staging = match ctx
+        .cfg
+        .release
+        .then(|| Staging::create(&ctx.cfg.cache_root))
+        .transpose()
+    {
+        Ok(staging) => staging,
+        Err(err) => {
+            log.err(format!("Error: {err:#}"));
+            log.err(
+                "WARNING: can't create the staging directory for the built assets; not releasing.",
+            );
+            failures.push("release (staging directory)".into());
+            None
+        }
+    };
     let release_env = env.clone();
     let one_at_a_time = Arc::new(Semaphore::new(1));
     let mut releases = JoinSet::new();
@@ -244,13 +259,13 @@ async fn build_phase(
             build::build_repo(&ctx.cfg, env, &sources, item, &mut log)
         });
         failures.extend(outcome.failures);
-        if !ctx.cfg.release || !outcome.releasable {
+        let Some(staging) = staging.as_ref().filter(|_| outcome.releasable) else {
             continue;
-        }
+        };
         if item.is_owned_by(&ctx.cfg.fork_owner) {
             released[i] = Some(false);
-            // Read now: the next build shares the target dir and could replace these files.
-            match target::read_assets(&ctx.cfg.build_dir, item.name()) {
+            // Stage now: the next build shares the target dir and could replace these files.
+            match staging.stage(&ctx.cfg.build_dir, item.name()) {
                 Ok(assets) => {
                     releases.spawn(release_task(
                         (i, item.clone()),
@@ -263,7 +278,7 @@ async fn build_phase(
                 Err(err) => {
                     log.err(format!("Error: {err:#}"));
                     log.err(format!(
-                        "WARNING: can't read the built assets of {}; not releasing it.",
+                        "WARNING: can't stage the built assets of {}; not releasing it.",
                         item.repo
                     ));
                 }
@@ -305,7 +320,7 @@ fn record_release(joined: Result<ReleaseDone, JoinError>, released: &mut [Option
 
 async fn release_task(
     (i, item): (usize, RepoItem),
-    assets: Vec<(String, Bytes)>,
+    assets: Vec<Asset>,
     ctx: Arc<Ctx>,
     env: GitEnv,
     one_at_a_time: Arc<Semaphore>,

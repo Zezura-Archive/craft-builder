@@ -1,5 +1,6 @@
 //! Cargo git dependencies redirected to local clones or forks.
 
+use super::create_private_dir;
 use crate::git;
 use crate::gitenv::GitEnv;
 use crate::repo::RepoItem;
@@ -8,7 +9,6 @@ use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
@@ -160,19 +160,7 @@ pub fn fetch_dependencies(
 }
 
 fn create_neutral_dir(cache_root: &Path) -> Result<PathBuf> {
-    let cwd = cache_root.join(format!("fetch-{}", std::process::id()));
-    std::fs::create_dir_all(cache_root)
-        .with_context(|| format!("failed to create {}", cache_root.display()))?;
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&cwd)
-        .with_context(|| {
-            format!(
-                "failed to create {}; remove it if it is stale",
-                cwd.display()
-            )
-        })?;
-    Ok(cwd)
+    create_private_dir(cache_root, &format!("fetch-{}", std::process::id()))
 }
 
 /// With `neutral`, runs there with the token; otherwise runs in `dir` without it.

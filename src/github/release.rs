@@ -1,14 +1,13 @@
 //! Release a built app.
 
 use crate::build::kind::read_metadata;
-use crate::build::target::asset_names;
+use crate::build::target::{Asset, asset_names, read_staged};
 use crate::context::Ctx;
 use crate::git::rev_parse;
 use crate::gitenv::GitEnv;
 use crate::repo::RepoItem;
 use crate::report::Log;
 use anyhow::{Context, Result, bail, ensure};
-use bytes::Bytes;
 use octocrab::Octocrab;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -141,16 +140,17 @@ fn plan(release: Option<Value>, expected: &[String], tag_sha: Option<&str>, sha:
     }
 }
 
-/// Replaces any same-named asset of release `id` (`existing` lists its current ones).
+/// Replaces any same-named asset of release `id` (`existing` lists its current ones), reading each
+/// staged asset into memory only for its own upload.
 async fn upload_assets(
     gh: &Octocrab,
     item: &RepoItem,
     id: u64,
     existing: &[Value],
-    assets: &[(String, Bytes)],
+    assets: &[Asset],
 ) -> Result<()> {
     let releases = gh.repos(item.owner(), item.name());
-    for (name, data) in assets {
+    for (name, file) in assets {
         for asset in existing.iter().filter(|a| a["name"] == name.as_str()) {
             let asset_id = asset["id"].as_u64().context("asset has no id")?;
             delete(
@@ -159,9 +159,11 @@ async fn upload_assets(
             )
             .await?;
         }
+        let data = tokio::task::block_in_place(|| read_staged(file))
+            .with_context(|| format!("can't read the staged {name}"))?;
         releases
             .releases()
-            .upload_asset(id, name, data.clone())
+            .upload_asset(id, name, data)
             .send()
             .await
             .with_context(|| format!("failed to upload {name}"))?;
@@ -229,7 +231,7 @@ pub async fn release_repo(
     ctx: &Ctx,
     env: &GitEnv,
     item: &RepoItem,
-    assets: &[(String, Bytes)],
+    assets: &[Asset],
     log: &mut Log,
 ) -> Result<()> {
     let (repo, name, branch) = (&item.repo, item.name(), &item.branch);

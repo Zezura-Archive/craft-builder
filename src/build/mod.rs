@@ -10,10 +10,29 @@ use crate::git;
 use crate::gitenv::GitEnv;
 use crate::repo::RepoItem;
 use crate::report::Log;
-use anyhow::anyhow;
+use anyhow::{Context, Result, anyhow};
 use deps::Sources;
 use kind::BuildKind;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 use target::{LINUX, WINDOWS};
+
+/// Creates `parent/name` with mode 0700, failing if it exists, and returns its path.
+pub(crate) fn create_private_dir(parent: &Path, name: &str) -> Result<PathBuf> {
+    let dir = parent.join(name);
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create {}", parent.display()))?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .with_context(|| {
+            format!(
+                "failed to create {}; remove it if it is stale",
+                dir.display()
+            )
+        })?;
+    Ok(dir)
+}
 
 #[derive(Debug, Default)]
 pub struct BuildOutcome {
