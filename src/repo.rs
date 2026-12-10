@@ -59,10 +59,9 @@ impl RepoItem {
 
     /// True if `wanted` equals `owner/name`, `name`, or the parent (case-insensitive).
     pub fn matches(&self, wanted: &str) -> bool {
-        let w = wanted.to_lowercase();
-        w == self.repo.to_lowercase()
-            || w == self.name().to_lowercase()
-            || (!self.parent.is_empty() && w == self.parent.to_lowercase())
+        wanted.eq_ignore_ascii_case(&self.repo)
+            || wanted.eq_ignore_ascii_case(self.name())
+            || (!self.parent.is_empty() && wanted.eq_ignore_ascii_case(&self.parent))
     }
 
     /// Whether the viewer can push (ADMIN, MAINTAIN or WRITE).
