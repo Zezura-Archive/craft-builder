@@ -4,17 +4,26 @@ use crate::config::Config;
 use crate::gitenv;
 use std::fmt::Display;
 use std::io::{self, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use tokio::signal::unix::{SignalKind, signal};
 
 /// How long a cargo step may run before it is killed.
 pub const CARGO_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// Child output kept per buffered step; the oldest output is dropped first.
 const MAX_CHILD_OUTPUT: usize = 4 << 20;
+
+/// How long to wait for a child's output to end once it has exited.
+const OUTPUT_GRACE: Duration = Duration::from_secs(5);
+
+/// Process groups of the timed children running now.
+static LIVE_GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// Failure entries such as `owner/name (clone)`, in occurrence order.
 pub type Failures = Vec<String>;
@@ -66,7 +75,8 @@ impl Log {
         self.run_until(cmd, None)
     }
 
-    /// Like [`Log::run`], but kills the child and fails with `TimedOut` after `limit`.
+    /// Like [`Log::run`], but the child gets its own process group, which is killed with it
+    /// after `limit` (failing with `TimedOut`) and when the child exits.
     pub fn run_with_timeout(
         &mut self,
         cmd: &mut Command,
@@ -77,6 +87,9 @@ impl Log {
 
     fn run_until(&mut self, cmd: &mut Command, limit: Option<Duration>) -> io::Result<ExitStatus> {
         cmd.stdin(Stdio::null());
+        if limit.is_some() {
+            cmd.process_group(0);
+        }
         let pipe = match self.0 {
             Sink::Live => None,
             Sink::Buffered(_) => {
@@ -92,10 +105,12 @@ impl Log {
         }
         let mut child = spawned?;
         let capture = pipe.map(|reader| Capture::start(reader, MAX_CHILD_OUTPUT));
-        let status = wait(&mut child, limit);
+        let status = match limit {
+            Some(limit) => wait_in_group(&mut child, limit),
+            None => child.wait(),
+        };
         if let (Sink::Buffered(buf), Some(capture)) = (&mut self.0, capture) {
-            // After a timeout a grandchild may still hold the pipe open: take what is there.
-            buf.push_str(&capture.finish(status.is_ok()));
+            buf.push_str(&capture.finish(OUTPUT_GRACE));
         }
         status
     }
@@ -117,7 +132,7 @@ impl Log {
     }
 }
 
-/// Waits for `child`; after `limit` kills it and fails with `TimedOut`.
+/// Waits for `child`; after `limit` kills it, and its process group if it leads one, and fails with `TimedOut`.
 pub fn wait(child: &mut Child, limit: Option<Duration>) -> io::Result<ExitStatus> {
     let Some(limit) = limit else {
         return child.wait();
@@ -128,6 +143,7 @@ pub fn wait(child: &mut Child, limit: Option<Duration>) -> io::Result<ExitStatus
             return Ok(status);
         }
         if Instant::now() >= deadline {
+            kill_group(child.id());
             child.kill()?;
             child.wait()?;
             return Err(io::Error::new(
@@ -137,6 +153,42 @@ pub fn wait(child: &mut Child, limit: Option<Duration>) -> io::Result<ExitStatus
         }
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Waits for `child`, which leads its own process group, then kills what is left of the group:
+/// build scripts and daemons a finished build leaves behind must not keep running or hold its output open.
+fn wait_in_group(child: &mut Child, limit: Duration) -> io::Result<ExitStatus> {
+    let pgid = child.id();
+    LIVE_GROUPS.lock().unwrap().push(pgid);
+    let status = wait(child, Some(limit));
+    kill_group(pgid);
+    LIVE_GROUPS.lock().unwrap().retain(|&live| live != pgid);
+    status
+}
+
+/// Kills every process in group `pgid`; does nothing if there is none.
+fn kill_group(pgid: u32) {
+    // SAFETY: `killpg` takes only integers and touches no memory.
+    unsafe { libc::killpg(pgid as libc::pid_t, libc::SIGKILL) };
+}
+
+/// On SIGINT or SIGTERM kills every running timed child's process group, then exits with the shell's
+/// `128 + signal` status. Those children are not in the terminal's foreground group, so Ctrl-C
+/// doesn't reach them. Call inside the tokio runtime.
+pub fn exit_on_signal() -> io::Result<()> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::spawn(async move {
+        let code = tokio::select! {
+            _ = interrupt.recv() => 130,
+            _ = terminate.recv() => 143,
+        };
+        for &pgid in LIVE_GROUPS.lock().unwrap().iter() {
+            kill_group(pgid);
+        }
+        std::process::exit(code);
+    });
+    Ok(())
 }
 
 /// The last `cap` bytes read from a child's merged output.
@@ -176,7 +228,8 @@ impl Tail {
 /// Reads a child's output pipe on a thread so the child never blocks on a full pipe.
 struct Capture {
     tail: Arc<Mutex<Tail>>,
-    reader: thread::JoinHandle<()>,
+    /// Receives once the reader has seen the pipe close.
+    done: Receiver<()>,
 }
 
 impl Capture {
@@ -187,21 +240,28 @@ impl Capture {
             dropped: false,
         }));
         let shared = Arc::clone(&tail);
-        let reader = thread::spawn(move || {
+        let (sender, done) = mpsc::channel();
+        thread::spawn(move || {
             let mut chunk = [0; 8192];
             while let Ok(n @ 1..) = pipe.read(&mut chunk) {
                 shared.lock().unwrap().push(&chunk[..n]);
             }
+            let _ = sender.send(());
         });
-        Self { tail, reader }
+        Self { tail, done }
     }
 
-    /// The captured text; `exited` waits for the pipe to close, otherwise the reader is left behind.
-    fn finish(self, exited: bool) -> String {
-        if exited {
-            let _ = self.reader.join();
+    /// The captured text. A process that escaped the child's group may keep the pipe open
+    /// forever, so after `grace` the reader is left behind and the text ends with a note.
+    fn finish(self, grace: Duration) -> String {
+        let closed = self.done.recv_timeout(grace).is_ok();
+        let mut text = self.tail.lock().unwrap().take_text();
+        if !closed {
+            text.push_str(
+                "[a leftover process still holds the output open; later output is lost]\n",
+            );
         }
-        self.tail.lock().unwrap().take_text()
+        text
     }
 }
 
@@ -315,6 +375,68 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
             assert!(start.elapsed() < Duration::from_secs(10));
         }
+    }
+
+    /// Whether process `pid` is alive; an unreaped zombie doesn't count.
+    fn is_running(pid: &str) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(')')
+                .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'))
+        })
+    }
+
+    /// Runs `script` with the path of a file it can write a background `sleep`'s pid to;
+    /// returns the result and that pid once the process is gone or after two seconds.
+    fn run_leaving_sleeper(
+        log: &mut Log,
+        script: &str,
+        limit: Duration,
+    ) -> (io::Result<ExitStatus>, bool) {
+        let pid_file = std::env::temp_dir().join(format!(
+            "craft-builder-pid-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let result = log.run_with_timeout(
+            Command::new("sh").args(["-c", script, "sh"]).arg(&pid_file),
+            limit,
+        );
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        std::fs::remove_file(&pid_file).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while is_running(pid.trim()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        (result, is_running(pid.trim()))
+    }
+
+    #[test]
+    fn timeout_kills_the_grandchildren_too() {
+        let script = r#"sleep 30 & echo $! > "$1"; wait"#;
+        let (result, alive) =
+            run_leaving_sleeper(&mut Log::buffered(), script, Duration::from_secs(1));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(!alive);
+    }
+
+    #[test]
+    fn leftover_background_processes_are_killed_after_a_normal_exit() {
+        let script = r#"sleep 30 & echo $! > "$1""#;
+        let start = Instant::now();
+        let (result, alive) =
+            run_leaving_sleeper(&mut Log::buffered(), script, Duration::from_secs(60));
+        assert!(result.unwrap().success());
+        assert!(!alive);
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn output_held_open_by_an_escaped_process_ends_after_the_grace_period() {
+        let (reader, mut writer) = io::pipe().unwrap();
+        let capture = Capture::start(reader, 1024);
+        writer.write_all(b"partial\n").unwrap();
+        let text = capture.finish(Duration::from_millis(100));
+        assert!(text.starts_with("partial\n[a leftover process"), "{text}");
     }
 
     #[test]

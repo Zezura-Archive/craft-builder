@@ -52,6 +52,7 @@ fn hide_environment() {
 }
 
 async fn run() -> Result<ExitCode> {
+    report::exit_on_signal()?;
     git::set_network_timeouts()?;
     let opts = Options::parse();
     let mut cfg = Config::from_env(&opts)?;
