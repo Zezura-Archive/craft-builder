@@ -1,4 +1,6 @@
 use anyhow::Result;
+use bytes::Bytes;
+use craft_builder::build::target;
 use craft_builder::build::{self, deps};
 use craft_builder::cli::{Mode, Options};
 use craft_builder::config::Config;
@@ -218,12 +220,25 @@ async fn build_phase(
         }
         if item.is_owned_by(&ctx.cfg.fork_owner) {
             released[i] = Some(false);
-            releases.spawn(release_task(
-                (i, item.clone()),
-                Arc::clone(ctx),
-                release_env.clone(),
-                Arc::clone(&one_at_a_time),
-            ));
+            // Read now: the next build shares the target dir and could replace these files.
+            match target::read_assets(&ctx.cfg.build_dir, item.name()) {
+                Ok(assets) => {
+                    releases.spawn(release_task(
+                        (i, item.clone()),
+                        assets,
+                        Arc::clone(ctx),
+                        release_env.clone(),
+                        Arc::clone(&one_at_a_time),
+                    ));
+                }
+                Err(err) => {
+                    log.err(format!("Error: {err:#}"));
+                    log.err(format!(
+                        "WARNING: can't read the built assets of {}; not releasing it.",
+                        item.repo
+                    ));
+                }
+            }
         } else {
             log.out("");
             log.out(format!(
@@ -261,6 +276,7 @@ fn record_release(joined: Result<ReleaseDone, JoinError>, released: &mut [Option
 
 async fn release_task(
     (i, item): (usize, RepoItem),
+    assets: Vec<(String, Bytes)>,
     ctx: Arc<Ctx>,
     env: GitEnv,
     one_at_a_time: Arc<Semaphore>,
@@ -271,7 +287,7 @@ async fn release_task(
         .expect("semaphore is never closed");
     let mut log = Log::buffered();
     log.header(format_args!("release {}", item.repo));
-    let ok = match release::release_repo(&ctx, &env, &item, &mut log).await {
+    let ok = match release::release_repo(&ctx, &env, &item, &assets, &mut log).await {
         Ok(()) => true,
         Err(err) => {
             log.err(format!("Error: {err:#}"));

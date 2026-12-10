@@ -1,6 +1,7 @@
 //! Release a built app.
 
 use crate::build::kind::read_metadata;
+use crate::build::target::asset_names;
 use crate::context::Ctx;
 use crate::git::rev_parse;
 use crate::gitenv::GitEnv;
@@ -23,10 +24,6 @@ fn release_notes(name: &str, version: &str, branch: &str, sha: &str) -> String {
     )
 }
 
-fn find_release<'a>(releases: &'a [Value], tag: &str) -> Option<&'a Value> {
-    releases.iter().find(|r| r["tag_name"] == tag)
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum Target {
     Commit(String),
@@ -46,9 +43,8 @@ fn is_not_found(err: &octocrab::Error) -> bool {
     matches!(err, octocrab::Error::GitHub { source, .. } if source.status_code.as_u16() == 404)
 }
 
-/// All releases of `repo`, up to 1000.
-async fn list_releases(gh: &Octocrab, repo: &str) -> Result<Vec<Value>> {
-    let mut releases = Vec::new();
+/// The release of `repo` tagged `tag`, draft or published; releases are listed newest first.
+async fn find_release(gh: &Octocrab, repo: &str, tag: &str) -> Result<Option<Value>> {
     for page in 1..=MAX_RELEASES / RELEASES_PER_PAGE {
         let batch: Vec<Value> = gh
             .get(
@@ -57,12 +53,16 @@ async fn list_releases(gh: &Octocrab, repo: &str) -> Result<Vec<Value>> {
             )
             .await?;
         let last = batch.len() < RELEASES_PER_PAGE;
-        releases.extend(batch);
+        if let Some(release) = batch.into_iter().find(|r| r["tag_name"] == tag) {
+            return Ok(Some(release));
+        }
         if last {
-            break;
+            return Ok(None);
         }
     }
-    Ok(releases)
+    bail!(
+        "{tag} is not among the newest {MAX_RELEASES} releases of {repo}; can't tell if it exists."
+    )
 }
 
 /// Commit sha the remote tag points at (annotated tags peeled), `None` if absent.
@@ -95,22 +95,51 @@ async fn delete_asset(gh: &Octocrab, repo: &str, id: u64) -> Result<()> {
     Ok(())
 }
 
+fn release_assets(release: &Value) -> &[Value] {
+    release["assets"].as_array().map_or(&[][..], Vec::as_slice)
+}
+
+/// What `release_repo` has to do for a tag, given what GitHub already holds.
+#[derive(Debug, PartialEq)]
+enum Action {
+    Create,
+    /// Repair or refresh this existing release in place.
+    Update(Value),
+    Skip,
+}
+
+/// A release is done only when it is published, carries every expected asset fully uploaded,
+/// and its tag points at the commit being released.
+fn plan(release: Option<Value>, expected: &[String], tag_sha: Option<&str>, sha: &str) -> Action {
+    let Some(release) = release else {
+        return Action::Create;
+    };
+    let uploaded = |name: &String| {
+        release_assets(&release)
+            .iter()
+            .any(|a| a["name"] == name.as_str() && a["state"] == "uploaded")
+    };
+    if release["draft"] == false && tag_sha == Some(sha) && expected.iter().all(uploaded) {
+        Action::Skip
+    } else {
+        Action::Update(release)
+    }
+}
+
+/// Replaces any same-named asset of release `id` (`existing` lists its current ones).
 async fn upload_assets(
     gh: &Octocrab,
     item: &RepoItem,
-    release: &Value,
+    id: u64,
+    existing: &[Value],
     assets: &[(String, Bytes)],
 ) -> Result<()> {
-    let id = release["id"].as_u64().context("release has no id")?;
-    let existing = release["assets"].as_array().map_or(&[][..], Vec::as_slice);
-    for (name, _) in assets {
+    let releases = gh.repos(item.owner(), item.name());
+    for (name, data) in assets {
         for asset in existing.iter().filter(|a| a["name"] == name.as_str()) {
             let asset_id = asset["id"].as_u64().context("asset has no id")?;
             delete_asset(gh, &item.repo, asset_id).await?;
         }
-    }
-    let releases = gh.repos(item.owner(), item.name());
-    for (name, data) in assets {
         releases
             .releases()
             .upload_asset(id, name, data.clone())
@@ -121,49 +150,14 @@ async fn upload_assets(
     Ok(())
 }
 
-/// Publish `v<version>-forked` of a built app with its two assets. HEAD must equal `origin/<branch>`.
-pub async fn release_repo(ctx: &Ctx, env: &GitEnv, item: &RepoItem, log: &mut Log) -> Result<()> {
-    let (repo, name, branch) = (&item.repo, item.name(), &item.branch);
-    let dir = item.dest(&ctx.cfg.dest_dir);
-    let gh = &ctx.gh;
-
-    let metadata = read_metadata(&dir, env)?;
-    let Some(package) = metadata.packages.iter().find(|p| p.name.as_str() == name) else {
-        bail!(
-            "no package '{name}' in the cargo metadata of {}.",
-            dir.display()
-        );
-    };
-    let version = package.version.to_string();
-
-    let sha = rev_parse(&dir, "HEAD")?;
-    if sha != rev_parse(&dir, &format!("origin/{branch}"))? {
-        bail!(
-            "{} HEAD differs from origin/{branch}; not releasing an unpushed build.",
-            dir.display()
-        );
-    }
-
-    let tag = format!("v{version}-forked");
-    let releases = list_releases(gh, repo).await?;
-    let release = find_release(&releases, &tag);
-    let tag_sha = remote_tag_commit(gh, repo, &tag).await?;
-    let notes = release_notes(name, &version, branch, &sha);
-
-    if release.is_some() && tag_sha.as_deref() == Some(sha.as_str()) {
-        log.out(format_args!("Already released: {repo} {tag} ({sha})"));
-        return Ok(());
-    }
-
-    let asset_dir = ctx.cfg.build_dir.join(name);
-    let assets = [
-        format!("{name}-linux-x86_64"),
-        format!("{name}-windows-x86_64.exe"),
-    ]
-    .into_iter()
-    .map(|file| read_asset(&asset_dir, file))
-    .collect::<Result<Vec<_>>>()?;
-
+/// Points `tag` at `sha`, creating it or force-moving it.
+async fn point_tag_at(
+    gh: &Octocrab,
+    repo: &str,
+    tag: &str,
+    tag_sha: Option<&str>,
+    sha: &str,
+) -> Result<()> {
     let git_ref = format!("refs/tags/{tag}");
     match tag_sha {
         None => {
@@ -186,32 +180,87 @@ pub async fn release_repo(ctx: &Ctx, env: &GitEnv, item: &RepoItem, log: &mut Lo
         }
         Some(_) => {}
     }
+    Ok(())
+}
 
+/// Version of the app and the commit to release; HEAD must equal `origin/<branch>`.
+fn local_state(dir: &Path, env: &GitEnv, item: &RepoItem) -> Result<(String, String)> {
+    let (name, branch) = (item.name(), &item.branch);
+    let metadata = read_metadata(dir, env)?;
+    let Some(package) = metadata.packages.iter().find(|p| p.name.as_str() == name) else {
+        bail!(
+            "no package '{name}' in the cargo metadata of {}.",
+            dir.display()
+        );
+    };
+    let sha = rev_parse(dir, "HEAD")?;
+    if sha != rev_parse(dir, &format!("origin/{branch}"))? {
+        bail!(
+            "{} HEAD differs from origin/{branch}; not releasing an unpushed build.",
+            dir.display()
+        );
+    }
+    Ok((package.version.to_string(), sha))
+}
+
+/// Publish `v<version>-forked` of a built app with its two assets. A release that is
+/// missing, a draft, or lacks an asset is repaired in place, and an existing tag is
+/// force-moved to HEAD. HEAD must equal `origin/<branch>`.
+pub async fn release_repo(
+    ctx: &Ctx,
+    env: &GitEnv,
+    item: &RepoItem,
+    assets: &[(String, Bytes)],
+    log: &mut Log,
+) -> Result<()> {
+    let (repo, name, branch) = (&item.repo, item.name(), &item.branch);
+    let gh = &ctx.gh;
+
+    let (version, sha) = tokio::task::spawn_blocking({
+        let (dir, env, item) = (item.dest(&ctx.cfg.dest_dir), env.clone(), item.clone());
+        move || local_state(&dir, &env, &item)
+    })
+    .await
+    .context("reading the local repo panicked")??;
+
+    let tag = format!("v{version}-forked");
+    let release = find_release(gh, repo, &tag).await?;
+    let tag_sha = remote_tag_commit(gh, repo, &tag).await?;
+    let notes = release_notes(name, &version, branch, &sha);
     let title = format!("{name} {tag}");
-    let url = format!("https://github.com/{repo}/releases/tag/{tag}");
-    if let Some(release) = release {
-        log.out(format_args!("Updating release {tag} on {repo} to {sha}..."));
-        upload_assets(gh, item, release, &assets).await?;
-        let id = release["id"].as_u64().context("release has no id")?;
-        let _: Value = gh
-            .patch(
-                format!("/repos/{repo}/releases/{id}"),
-                Some(&json!({ "name": title, "body": notes })),
-            )
-            .await
-            .context("failed to edit the release")?;
-        log.out(format_args!("Updated: {url}"));
-    } else {
-        log.out(format_args!("Creating release {tag} on {repo} at {sha}..."));
-        let created: Value = gh
-            .post(
+
+    let release = match plan(release, &asset_names(name), tag_sha.as_deref(), &sha) {
+        Action::Skip => {
+            log.out(format_args!("Already released: {repo} {tag} ({sha})"));
+            return Ok(());
+        }
+        Action::Update(release) => {
+            log.out(format_args!("Updating release {tag} on {repo} to {sha}..."));
+            release
+        }
+        Action::Create => {
+            log.out(format_args!("Creating release {tag} on {repo} at {sha}..."));
+            gh.post(
                 format!("/repos/{repo}/releases"),
-                Some(&json!({ "tag_name": tag, "name": title, "body": notes, "draft": true })),
+                Some(&json!({ "tag_name": tag, "name": title, "draft": true })),
             )
             .await
-            .context("failed to create the release")?;
-        upload_assets(gh, item, &created, &assets).await?;
-        let id = created["id"].as_u64().context("release has no id")?;
+            .context("failed to create the release")?
+        }
+    };
+
+    // The tag moves last, so a failure part-way leaves a release `plan` repairs on the next run.
+    let id = release["id"].as_u64().context("release has no id")?;
+    upload_assets(gh, item, id, release_assets(&release), assets).await?;
+    let _: Value = gh
+        .patch(
+            format!("/repos/{repo}/releases/{id}"),
+            Some(&json!({ "name": title, "body": notes })),
+        )
+        .await
+        .context("failed to edit the release")?;
+    point_tag_at(gh, repo, &tag, tag_sha.as_deref(), &sha).await?;
+    if release["draft"] == true {
         let _: Value = gh
             .patch(
                 format!("/repos/{repo}/releases/{id}"),
@@ -219,15 +268,11 @@ pub async fn release_repo(ctx: &Ctx, env: &GitEnv, item: &RepoItem, log: &mut Lo
             )
             .await
             .context("failed to publish the release")?;
-        log.out(format_args!("Released: {url}"));
     }
+    log.out(format_args!(
+        "Released: https://github.com/{repo}/releases/tag/{tag}"
+    ));
     Ok(())
-}
-
-fn read_asset(dir: &Path, file: String) -> Result<(String, Bytes)> {
-    let path = dir.join(&file);
-    let data = std::fs::read(&path).with_context(|| format!("can't read {}", path.display()))?;
-    Ok((file, data.into()))
 }
 
 #[cfg(test)]
@@ -244,14 +289,54 @@ mod tests {
         );
     }
 
+    fn release(draft: bool, assets: &[(&str, &str)]) -> Value {
+        let assets: Vec<Value> = assets
+            .iter()
+            .map(|(name, state)| json!({ "name": name, "state": state, "id": 1 }))
+            .collect();
+        json!({ "id": 7, "draft": draft, "assets": assets })
+    }
+
+    fn plan_for(release: Option<&Value>, tag_sha: Option<&str>) -> Action {
+        plan(release.cloned(), &asset_names("app"), tag_sha, "new")
+    }
+
+    const UPLOADED: [(&str, &str); 2] = [
+        ("app-linux-x86_64", "uploaded"),
+        ("app-windows-x86_64.exe", "uploaded"),
+    ];
+
     #[test]
-    fn finds_release_by_exact_tag() {
-        let releases = [
-            json!({ "tag_name": "v1.0.0-forked", "id": 1 }),
-            json!({ "tag_name": "v1.0.0", "id": 2 }),
-        ];
-        assert_eq!(find_release(&releases, "v1.0.0").unwrap()["id"], 2);
-        assert!(find_release(&releases, "v2.0.0-forked").is_none());
+    fn complete_release_is_skipped() {
+        let done = release(false, &UPLOADED);
+        assert_eq!(plan_for(Some(&done), Some("new")), Action::Skip);
+    }
+
+    #[test]
+    fn missing_release_is_created() {
+        assert_eq!(plan_for(None, None), Action::Create);
+        assert_eq!(plan_for(None, Some("new")), Action::Create);
+    }
+
+    #[test]
+    fn incomplete_release_is_updated() {
+        let draft = release(true, &UPLOADED);
+        let missing_asset = release(false, &UPLOADED[..1]);
+        let mut half = UPLOADED;
+        half[1].1 = "starter";
+        let half_uploaded = release(false, &half);
+        let done = release(false, &UPLOADED);
+        for incomplete in [draft, missing_asset, half_uploaded] {
+            assert_eq!(
+                plan_for(Some(&incomplete), Some("new")),
+                Action::Update(incomplete)
+            );
+        }
+        assert_eq!(
+            plan_for(Some(&done), Some("old")),
+            Action::Update(done.clone())
+        );
+        assert_eq!(plan_for(Some(&done), None), Action::Update(done));
     }
 
     #[test]

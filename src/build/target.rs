@@ -5,6 +5,7 @@ use crate::config::Config;
 use crate::gitenv::GitEnv;
 use crate::report::{CARGO_TIMEOUT, Log};
 use anyhow::{Context, Result, bail, ensure};
+use bytes::Bytes;
 use std::path::Path;
 use std::process::Command;
 
@@ -52,6 +53,21 @@ pub fn asset_name(name: &str, target: &Target) -> String {
 /// Asset file names of an app's binaries, one per target.
 pub fn asset_names(name: &str) -> [String; 2] {
     [asset_name(name, &LINUX), asset_name(name, &WINDOWS)]
+}
+
+/// Reads an app's asset files from `build_dir`; call right after its build, before another repo's build can touch them.
+pub fn read_assets(build_dir: &Path, name: &str) -> Result<Vec<(String, Bytes)>> {
+    let dir = build_dir.join(name);
+    asset_names(name)
+        .into_iter()
+        .map(|file| {
+            let path = dir.join(&file);
+            ensure_regular_file(&path)?;
+            let data =
+                std::fs::read(&path).with_context(|| format!("can't read {}", path.display()))?;
+            Ok((file, data.into()))
+        })
+        .collect()
 }
 
 /// Builds `dir` for `target`; for `Bin` repos copies the binary to `build_dir/<name>/` as [`asset_name`].
@@ -192,6 +208,31 @@ mod tests {
         assert_eq!(
             asset_names("app"),
             ["app-linux-x86_64", "app-windows-x86_64.exe"]
+        );
+    }
+
+    #[test]
+    fn reads_only_regular_asset_files() {
+        let dir = std::env::temp_dir().join(format!("craft-builder-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("app-linux-x86_64"), "elf").unwrap();
+        let missing = read_assets(&dir, "app").is_err();
+        std::fs::write(dir.join("secret"), "s").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret"), app.join("app-windows-x86_64.exe")).unwrap();
+        let linked = read_assets(&dir, "app").is_err();
+        std::fs::remove_file(app.join("app-windows-x86_64.exe")).unwrap();
+        std::fs::write(app.join("app-windows-x86_64.exe"), "pe").unwrap();
+        let assets = read_assets(&dir, "app");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(missing && linked);
+        assert_eq!(
+            assets.unwrap(),
+            [
+                ("app-linux-x86_64".to_owned(), Bytes::from("elf")),
+                ("app-windows-x86_64.exe".to_owned(), Bytes::from("pe"))
+            ]
         );
     }
 
