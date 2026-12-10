@@ -35,6 +35,7 @@
       stdenv.cc
     ];
 
+    # Puts alsa.pc on PKG_CONFIG_PATH for the cargo builds of the apps, in the wrapper and the dev shell.
     alsaPkgConfig = "${pkgs.alsa-lib.dev}/lib/pkgconfig";
   in {
     packages.${system}.default =
@@ -43,8 +44,15 @@
         rustc = rust;
       }).buildRustPackage {
         pname = "craft-builder";
-        version = "0.1.0";
-        src = self;
+        version = (pkgs.lib.importTOML ./Cargo.toml).package.version;
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [
+            ./Cargo.toml
+            ./Cargo.lock
+            ./src
+          ];
+        };
         cargoLock.lockFile = ./Cargo.lock;
 
         nativeBuildInputs = with pkgs; [pkg-config makeWrapper];
