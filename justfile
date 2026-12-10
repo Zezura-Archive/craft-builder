@@ -5,7 +5,8 @@ set positional-arguments
 default:
     @just --list
 
-# Clone, sync, build, release and clean up; extra options pass through (e.g. --only filmcraft -j 8)
+# Clone, sync, build, release and delete the default caches, after asking; extra options pass through (e.g. --only filmcraft -j 8)
+[confirm]
 release *args:
     nix run . -- --config config.toml --release "$@"
 
@@ -36,4 +37,4 @@ fmt:
 # Delete CARGO_TARGET_DIR and SCCACHE_DIR
 [confirm]
 clean:
-    nix run . -- --clean
+    nix run . -- --config config.toml --clean
