@@ -22,7 +22,7 @@ async fn main() -> ExitCode {
     match run().await {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("Error: {err}");
+            eprintln!("Error: {err:#}");
             ExitCode::FAILURE
         }
     }
@@ -56,7 +56,7 @@ async fn run() -> Result<ExitCode> {
         println!("Selected {} of them with --only.", selected.len());
         selected
     };
-    let items = [libraries.clone(), apps.clone()].concat();
+    let items: Vec<RepoItem> = libraries.iter().chain(&apps).cloned().collect();
     repo::ensure_unique_names(&items)?;
     println!(
         "Syncing {} repo(s) into {}",
