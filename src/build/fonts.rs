@@ -163,8 +163,9 @@ pub fn prepare_craft_fonts(cfg: &Config, env: &GitEnv, git_ref: &str, log: &mut 
 
 fn recreate(cfg: &Config, dir: &Path, synced: &Path, env: &GitEnv, log: &mut Log) -> Result<()> {
     let keep = [&*cfg.dest_dir, &cfg.build_dir, &cfg.cargo_target_dir];
+    let cwd = std::env::current_dir().context("can't determine the current directory")?;
     ensure!(
-        !clean::is_protected(dir, &cfg.home, &keep),
+        !clean::is_protected(dir, &cfg.home, &cwd, &keep),
         "refusing to remove craft-fonts cache at {}.",
         dir.display()
     );

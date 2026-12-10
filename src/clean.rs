@@ -1,32 +1,140 @@
-//! `--clean`: delete the build caches.
+//! `--clean` and the cleanup after a release: delete the build caches.
 
 use crate::config::Config;
-use crate::tools::find_in_path;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// True if both caches were removed (or absent).
-pub fn run(cfg: &Config) -> bool {
-    if find_in_path("sccache").is_some() {
-        let _ = Command::new("sccache")
-            .arg("--stop-server")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+/// Why the caches are being cleaned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    /// `--clean`.
+    Flag,
+    /// The cleanup at the end of a release run.
+    AfterRelease,
+}
+
+/// A cache directory, whether the user chose it, and the paths that must survive its removal.
+struct Cache<'a> {
+    label: &'a str,
+    dir: &'a Path,
+    user_set: bool,
+    keep: &'a [&'a Path],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Plan {
+    /// Nothing to remove, or deliberately skipped.
+    Nothing,
+    Refused,
+    Remove(PathBuf),
+}
+
+/// True if both caches were removed, skipped or absent; false if one was refused or failed.
+pub fn run(cfg: &Config, trigger: Trigger) -> bool {
+    let Ok(cwd) = std::env::current_dir() else {
+        eprintln!("Error: can't determine the current directory.");
+        return false;
+    };
+    let (dest, build, fonts) = (&*cfg.dest_dir, &*cfg.build_dir, &*cfg.craft_fonts_cache);
+    let target_dir = &*cfg.cargo_target_dir;
+    let target = Cache {
+        label: "cargo target dir",
+        dir: target_dir,
+        user_set: cfg.cargo_target_dir_user_set,
+        keep: &[dest, build, fonts],
+    };
+    let sccache = Cache {
+        label: "sccache cache",
+        dir: &cfg.sccache_dir,
+        user_set: cfg.sccache_dir_user_set,
+        keep: &[dest, build, fonts, target_dir],
+    };
+    let target_plan = plan(&target, trigger, &cfg.home, &cwd);
+    let sccache_plan = plan(&sccache, trigger, &cfg.home, &cwd);
+    if matches!(sccache_plan, Plan::Remove(_)) {
+        stop_sccache_server(&cfg.rustc_wrapper);
     }
-    let (dest, build, target_dir) = (&cfg.dest_dir, &cfg.build_dir, &cfg.cargo_target_dir);
-    let target = remove_cache_dir("cargo target dir", target_dir, &cfg.home, &[dest, build]);
-    let sccache = remove_cache_dir(
-        "sccache cache",
-        &cfg.sccache_dir,
-        &cfg.home,
-        &[dest, build, target_dir],
-    );
-    let ok = target && sccache;
-    if ok {
-        println!("Build caches cleaned.");
+    let target_ok = execute(target.label, target_plan);
+    let sccache_ok = execute(sccache.label, sccache_plan);
+    target_ok && sccache_ok
+}
+
+fn plan(cache: &Cache, trigger: Trigger, home: &Path, cwd: &Path) -> Plan {
+    let Cache {
+        label,
+        dir,
+        user_set,
+        keep,
+    } = *cache;
+    if !dir.exists() {
+        println!("No {label} at {}; nothing to remove.", dir.display());
+        return Plan::Nothing;
     }
-    ok
+    if user_set && trigger == Trigger::AfterRelease {
+        eprintln!(
+            "WARNING: not removing the {label} at {}: you set it, so it may be shared. Run `craft-builder --clean` or delete it by hand.",
+            dir.display()
+        );
+        return Plan::Nothing;
+    }
+    let Ok(resolved) = dir.canonicalize() else {
+        eprintln!("Error: can't resolve the {label} at {}.", dir.display());
+        return Plan::Refused;
+    };
+    if is_protected(dir, home, cwd, keep) {
+        eprintln!(
+            "Error: refusing to remove the {label} at {}.",
+            resolved.display()
+        );
+        return Plan::Refused;
+    }
+    if user_set && !resolved.join("CACHEDIR.TAG").is_file() {
+        eprintln!(
+            "Error: refusing to remove the {label} at {}: you set it and it has no CACHEDIR.TAG. Delete it by hand.",
+            resolved.display()
+        );
+        return Plan::Refused;
+    }
+    Plan::Remove(resolved)
+}
+
+fn stop_sccache_server(wrapper: &str) {
+    if Path::new(wrapper)
+        .file_name()
+        .is_none_or(|n| n != "sccache")
+    {
+        return;
+    }
+    let stopped = Command::new(wrapper)
+        .arg("--stop-server")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match stopped {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!(
+            "WARNING: `{wrapper} --stop-server` failed ({status}); no server may be running, or it may still use the cache."
+        ),
+        Err(err) => eprintln!("WARNING: can't run `{wrapper} --stop-server`: {err}"),
+    }
+}
+
+/// True unless the plan was refused or the removal failed.
+fn execute(label: &str, plan: Plan) -> bool {
+    let Plan::Remove(path) = plan else {
+        return plan == Plan::Nothing;
+    };
+    println!("Removing {label}: {}", path.display());
+    let removed = if path.is_dir() {
+        std::fs::remove_dir_all(&path)
+    } else {
+        std::fs::remove_file(&path)
+    };
+    if let Err(err) = removed {
+        eprintln!("Error: failed to remove {}: {err}", path.display());
+        return false;
+    }
+    true
 }
 
 fn variants(path: &Path) -> Vec<PathBuf> {
@@ -35,83 +143,103 @@ fn variants(path: &Path) -> Vec<PathBuf> {
     all
 }
 
-/// Whether deleting `path` is unsafe: it is `/`, `home` or an ancestor of it, or equals
-/// or contains any `keep` path. Compared both lexically and canonicalized.
-pub fn is_protected(path: &Path, home: &Path, keep: &[&Path]) -> bool {
-    let protected: Vec<PathBuf> = std::iter::once(home)
+/// Whether deleting `path` is unsafe: it is relative, `/`, `home`, `cwd` or an ancestor of
+/// either, equal to or inside any `keep` path, or an ancestor of one. Compared both
+/// lexically and canonicalized.
+pub fn is_protected(path: &Path, home: &Path, cwd: &Path, keep: &[&Path]) -> bool {
+    if !path.is_absolute() {
+        return true;
+    }
+    let survivors: Vec<PathBuf> = [home, cwd]
+        .into_iter()
         .chain(keep.iter().copied())
         .flat_map(variants)
         .collect();
+    let keep_dirs: Vec<PathBuf> = keep.iter().copied().flat_map(variants).collect();
     variants(path).iter().any(|p| {
         p == Path::new("/")
-            || (variants(home).iter().any(|h| h.starts_with(p)))
-            || protected.iter().any(|k| k.starts_with(p))
+            || survivors.iter().any(|s| s.starts_with(p))
+            || keep_dirs.iter().any(|k| p.starts_with(k))
     })
-}
-
-/// Removes `dir` unless protected; true on success or if it does not exist.
-pub fn remove_cache_dir(label: &str, dir: &Path, home: &Path, keep: &[&Path]) -> bool {
-    if !dir.exists() {
-        println!("No {label} at {}; nothing to remove.", dir.display());
-        return true;
-    }
-    let Ok(resolved) = dir.canonicalize() else {
-        eprintln!("Error: can't resolve {label} at {}.", dir.display());
-        return false;
-    };
-    if is_protected(dir, home, keep) {
-        eprintln!(
-            "Error: refusing to remove {label} at {}.",
-            resolved.display()
-        );
-        return false;
-    }
-    println!("Removing {label}: {}", resolved.display());
-    let removed = if resolved.is_dir() {
-        std::fs::remove_dir_all(&resolved)
-    } else {
-        std::fs::remove_file(&resolved)
-    };
-    if let Err(err) = removed {
-        eprintln!("Error: failed to remove {}: {err}", resolved.display());
-        return false;
-    }
-    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn scratch(name: &str) -> std::path::PathBuf {
+    const CWD: &str = "/nowhere/cwd";
+
+    fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("craft-builder-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
+    fn cache<'a>(dir: &'a Path, user_set: bool, keep: &'a [&'a Path]) -> Cache<'a> {
+        Cache {
+            label: "cache",
+            dir,
+            user_set,
+            keep,
+        }
+    }
+
+    fn plan_in(cache: &Cache, trigger: Trigger, home: &Path) -> Plan {
+        plan(cache, trigger, home, Path::new(CWD))
+    }
+
     #[test]
     fn refuses_root_and_home() {
         let home = scratch("home");
-        assert!(!remove_cache_dir("cache", Path::new("/"), &home, &[]));
-        assert!(!remove_cache_dir("cache", &home, &home, &[]));
+        for dir in [Path::new("/"), &home] {
+            assert_eq!(
+                plan_in(&cache(dir, false, &[]), Trigger::Flag, &home),
+                Plan::Refused
+            );
+        }
         assert!(home.exists());
         std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
-    fn missing_is_fine_and_existing_is_removed() {
+    fn missing_is_fine_and_default_dir_is_removed() {
         let home = scratch("home2");
-        let cache = home.join("cache");
-        assert!(remove_cache_dir("cache", &cache, &home, &[]));
-        std::fs::create_dir_all(cache.join("sub")).unwrap();
-        assert!(remove_cache_dir("cache", &cache, &home, &[]));
-        assert!(!cache.exists());
+        let dir = home.join("cache");
+        let missing = cache(&dir, false, &[]);
+        assert_eq!(plan_in(&missing, Trigger::Flag, &home), Plan::Nothing);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for trigger in [Trigger::Flag, Trigger::AfterRelease] {
+            let plan = plan_in(&cache(&dir, false, &[]), trigger, &home);
+            assert_eq!(plan, Plan::Remove(dir.canonicalize().unwrap()));
+        }
+        assert!(execute(
+            "cache",
+            plan_in(&cache(&dir, false, &[]), Trigger::Flag, &home)
+        ));
+        assert!(!dir.exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn user_set_dir_needs_cachedir_tag_and_is_skipped_after_release() {
+        let home = scratch("home3");
+        let dir = home.join("cache");
+        std::fs::create_dir_all(&dir).unwrap();
+        let user = cache(&dir, true, &[]);
+        assert_eq!(plan_in(&user, Trigger::Flag, &home), Plan::Refused);
+        assert_eq!(plan_in(&user, Trigger::AfterRelease, &home), Plan::Nothing);
+        std::fs::write(dir.join("CACHEDIR.TAG"), "").unwrap();
+        assert_eq!(
+            plan_in(&user, Trigger::Flag, &home),
+            Plan::Remove(dir.canonicalize().unwrap())
+        );
+        assert_eq!(plan_in(&user, Trigger::AfterRelease, &home), Plan::Nothing);
         std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn protects_home_ancestors_and_kept_paths() {
-        let home = Path::new("/h/u");
+        let (home, cwd) = (Path::new("/h/u"), Path::new(CWD));
         let keep = [Path::new("/h/u/repos/forks"), Path::new("/b/builds")];
         for p in [
             "/",
@@ -122,10 +250,40 @@ mod tests {
             "/b",
             "/b/builds",
         ] {
-            assert!(is_protected(Path::new(p), home, &keep), "{p}");
+            assert!(is_protected(Path::new(p), home, cwd, &keep), "{p}");
         }
-        for p in ["/h/u/cache", "/h/u/repos/forks/x", "/b/other", "/h/user"] {
-            assert!(!is_protected(Path::new(p), home, &keep), "{p}");
+        for p in ["/h/u/cache", "/b/other", "/h/user"] {
+            assert!(!is_protected(Path::new(p), home, cwd, &keep), "{p}");
+        }
+    }
+
+    #[test]
+    fn protects_paths_inside_a_keep_dir() {
+        let keep = [Path::new("/h/u/repos/forks"), Path::new("/b/builds")];
+        for p in ["/h/u/repos/forks/x", "/b/builds/a/b"] {
+            assert!(
+                is_protected(Path::new(p), Path::new("/h/u"), Path::new(CWD), &keep),
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn protects_relative_paths() {
+        let (home, cwd) = (Path::new("/h/u"), Path::new(CWD));
+        for p in ["cache", "./cache", "../cache", "", "~/cache"] {
+            assert!(is_protected(Path::new(p), home, cwd, &[]), "{p}");
+        }
+    }
+
+    #[test]
+    fn protects_cwd_and_its_ancestors_only() {
+        let (home, cwd) = (Path::new("/h/u"), Path::new("/w/proj/sub"));
+        for p in ["/w", "/w/proj", "/w/proj/sub"] {
+            assert!(is_protected(Path::new(p), home, cwd, &[]), "{p}");
+        }
+        for p in ["/w/proj/sub/target", "/w/other", "/w/proj/subx"] {
+            assert!(!is_protected(Path::new(p), home, cwd, &[]), "{p}");
         }
     }
 
@@ -136,8 +294,12 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let link = root.join("link");
         std::os::unix::fs::symlink(&home, &link).unwrap();
-        assert!(is_protected(&link, Path::new("/nowhere"), &[&home]));
-        assert!(!remove_cache_dir("cache", &link, &home, &[]));
+        let cwd = Path::new(CWD);
+        assert!(is_protected(&link, Path::new("/nowhere"), cwd, &[&home]));
+        assert_eq!(
+            plan_in(&cache(&link, false, &[]), Trigger::Flag, &home),
+            Plan::Refused
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

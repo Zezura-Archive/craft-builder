@@ -2,6 +2,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use craft_builder::build::target;
 use craft_builder::build::{self, deps};
+use craft_builder::clean::Trigger;
 use craft_builder::cli::{Mode, Options};
 use craft_builder::config::Config;
 use craft_builder::context::Ctx;
@@ -33,7 +34,7 @@ async fn run() -> Result<ExitCode> {
     let opts = Options::parse();
     let mut cfg = Config::from_env(&opts)?;
     if opts.mode == Mode::Clean {
-        return Ok(if clean::run(&cfg) {
+        return Ok(if clean::run(&cfg, Trigger::Flag) {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -110,7 +111,7 @@ async fn run() -> Result<ExitCode> {
         report::sccache_stats(&ctx.cfg);
     }
 
-    if ctx.cfg.release && !clean::run(&ctx.cfg) {
+    if ctx.cfg.release && !clean::run(&ctx.cfg, Trigger::AfterRelease) {
         failures.push("cleanup".into());
     }
 

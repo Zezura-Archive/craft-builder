@@ -48,10 +48,11 @@ struct Raw {
     /// Clone, sync, build; no release, no cleanup.
     #[arg(long, overrides_with = "build", conflicts_with_all = ["sync", "release", "clean"])]
     build: bool,
-    /// Clone, sync, build, release, clean up (default).
+    /// Clone, sync, build, release, then remove the default build caches (default).
     #[arg(long, overrides_with = "release", conflicts_with_all = ["sync", "build", "clean"])]
     release: bool,
-    /// Delete CARGO_TARGET_DIR and SCCACHE_DIR, nothing else; takes only --config.
+    /// Delete CARGO_TARGET_DIR and SCCACHE_DIR, nothing else; takes only --config. A directory you set
+    /// yourself is removed only if it holds a CACHEDIR.TAG.
     #[arg(long, overrides_with = "clean", conflicts_with_all = ["sync", "build", "release"])]
     clean: bool,
     /// Hard-reset instead of fast-forward only, on GitHub and locally; discards fork commits upstream lacks and local changes in existing clones.

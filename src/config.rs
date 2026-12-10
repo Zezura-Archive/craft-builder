@@ -20,10 +20,14 @@ pub struct Config {
     pub dest_dir: PathBuf,
     pub build_dir: PathBuf,
     pub cargo_target_dir: PathBuf,
+    /// `CARGO_TARGET_DIR` was set, so the dir may be shared with other projects.
+    pub cargo_target_dir_user_set: bool,
     /// Empty means no wrapper.
     pub rustc_wrapper: String,
     pub craft_fonts_cache: PathBuf,
     pub sccache_dir: PathBuf,
+    /// `SCCACHE_DIR` was set, so the dir may be shared with other projects.
+    pub sccache_dir_user_set: bool,
     pub sccache_cache_size: String,
     pub fork_owner: String,
     pub apps: Vec<String>,
@@ -126,8 +130,6 @@ impl Config {
         let nonempty = |key: &str| get(key).filter(|v| !v.is_empty());
         let path_or = |key: &str, default: PathBuf| nonempty(key).map_or(default, PathBuf::from);
         let cache = home.join(".cache/craft-forks");
-        let sccache_base =
-            nonempty("XDG_CACHE_HOME").map_or_else(|| home.join(".cache"), PathBuf::from);
 
         Self {
             home: home.to_owned(),
@@ -145,9 +147,11 @@ impl Config {
                 .clone()
                 .unwrap_or_else(|| home.join("builds/craft-apps")),
             cargo_target_dir: path_or("CARGO_TARGET_DIR", cache.join("target")),
+            cargo_target_dir_user_set: nonempty("CARGO_TARGET_DIR").is_some(),
             rustc_wrapper: get("RUSTC_WRAPPER").unwrap_or_else(|| "sccache".into()),
             craft_fonts_cache: path_or("CRAFT_FONTS_CACHE", cache.join("craft-fonts")),
-            sccache_dir: path_or("SCCACHE_DIR", sccache_base.join("sccache")),
+            sccache_dir: path_or("SCCACHE_DIR", cache.join("sccache")),
+            sccache_dir_user_set: nonempty("SCCACHE_DIR").is_some(),
             sccache_cache_size: nonempty("SCCACHE_CACHE_SIZE").unwrap_or_else(|| "30G".into()),
             fork_owner: file
                 .fork_owner
@@ -339,7 +343,11 @@ mod tests {
             c.craft_fonts_cache,
             Path::new("/home/u/.cache/craft-forks/craft-fonts")
         );
-        assert_eq!(c.sccache_dir, Path::new("/home/u/.cache/sccache"));
+        assert_eq!(
+            c.sccache_dir,
+            Path::new("/home/u/.cache/craft-forks/sccache")
+        );
+        assert!(!c.cargo_target_dir_user_set && !c.sccache_dir_user_set);
         assert_eq!(c.sccache_cache_size, "30G");
         assert_eq!(
             config(&[("SCCACHE_CACHE_SIZE", "50G")]).sccache_cache_size,
@@ -438,15 +446,17 @@ mod tests {
     }
 
     #[test]
-    fn sccache_dir_follows_xdg_cache_home() {
+    fn cache_dirs_from_the_environment_are_user_set() {
+        let c = config(&[("SCCACHE_DIR", "/s"), ("CARGO_TARGET_DIR", "/t")]);
+        assert_eq!(c.sccache_dir, Path::new("/s"));
+        assert_eq!(c.cargo_target_dir, Path::new("/t"));
+        assert!(c.sccache_dir_user_set && c.cargo_target_dir_user_set);
+        let c = config(&[("SCCACHE_DIR", ""), ("XDG_CACHE_HOME", "/x")]);
         assert_eq!(
-            config(&[("XDG_CACHE_HOME", "/x")]).sccache_dir,
-            Path::new("/x/sccache")
+            c.sccache_dir,
+            Path::new("/home/u/.cache/craft-forks/sccache")
         );
-        assert_eq!(
-            config(&[("SCCACHE_DIR", "/s")]).sccache_dir,
-            Path::new("/s")
-        );
+        assert!(!c.sccache_dir_user_set);
     }
 
     #[test]

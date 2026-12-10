@@ -221,6 +221,7 @@ pub fn sccache_stats(cfg: &Config) {
     {
         let _ = writeln!(io::stdout().lock());
         let _ = Command::new(&cfg.rustc_wrapper)
+            .env("SCCACHE_DIR", &cfg.sccache_dir)
             .arg("--show-stats")
             .status();
     }
