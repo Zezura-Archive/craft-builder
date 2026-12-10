@@ -5,6 +5,8 @@ use crate::git;
 use crate::github::fork::sync_fork;
 use crate::repo::RepoItem;
 use crate::report::Log;
+use anyhow::{Context, Result};
+use std::path::Path;
 use tokio::task::block_in_place;
 
 #[derive(Clone, Copy)]
@@ -44,10 +46,9 @@ pub fn clone_repo(ctx: &Ctx, item: &RepoItem, log: &mut Log) -> Result<(), Strin
 
     if !dest.exists() {
         log.out(format!("Cloning into {}...", dest.display()));
-        if let Err(err) = block_in_place(|| git::clone_repo(item, &dest, &ctx.token)) {
+        if let Err(err) = block_in_place(|| clone_atomically(item, &dest, &ctx.token, log)) {
             log.err(format!("Error: {err:#}"));
             log.err(format!("WARNING: failed to clone {repo}"));
-            let _ = std::fs::remove_dir_all(&dest);
             return Err(format!("{repo} (clone)"));
         }
     } else if !dest.join(".git").is_dir() {
@@ -57,9 +58,43 @@ pub fn clone_repo(ctx: &Ctx, item: &RepoItem, log: &mut Log) -> Result<(), Strin
         ));
         return Err(format!("{repo} (not a git repo: {})", dest.display()));
     } else {
+        check_origin(item, &dest, log)?;
         log.out(format!("Already cloned: {}", dest.display()));
     }
     Ok(())
+}
+
+/// Clones next to `dest` and renames into place, so a failed clone never leaves a partial `dest`.
+fn clone_atomically(item: &RepoItem, dest: &Path, token: &str, log: &mut Log) -> Result<()> {
+    let mut name = dest
+        .file_name()
+        .context("destination has no name")?
+        .to_owned();
+    name.push(".partial");
+    let partial = dest.with_file_name(name);
+    if partial.exists() {
+        std::fs::remove_dir_all(&partial)
+            .with_context(|| format!("failed to remove stale {}", partial.display()))?;
+    }
+    if let Err(err) = git::clone_repo(item, &partial, token) {
+        if let Err(cleanup) = std::fs::remove_dir_all(&partial) {
+            log.err(format!(
+                "WARNING: failed to remove {}: {cleanup}",
+                partial.display()
+            ));
+        }
+        return Err(err);
+    }
+    std::fs::rename(&partial, dest)
+        .with_context(|| format!("failed to move {} into place", partial.display()))
+}
+
+/// An existing clone must have `item.repo` as origin; syncing (especially `--force`) would otherwise rewrite someone else's repo.
+fn check_origin(item: &RepoItem, dest: &Path, log: &mut Log) -> Result<(), String> {
+    git::ensure_origin(dest, &item.repo).map_err(|err| {
+        log.err(format!("Error: {err:#}"));
+        format!("{} (unexpected origin)", item.repo)
+    })
 }
 
 /// Syncs the fork on GitHub, then fast-forwards the local clone; failures as for [`clone_repo`].

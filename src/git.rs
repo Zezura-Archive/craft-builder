@@ -57,6 +57,30 @@ pub fn callbacks(token: &str) -> RemoteCallbacks<'_> {
     cb
 }
 
+/// Whether `url` (https or ssh form) points at GitHub repo `owner/name`, ignoring case and `.git`.
+fn is_github_repo(url: &str, repo: &str) -> bool {
+    let url = rewrite_url(url);
+    url.strip_prefix("https://github.com/")
+        .map(|path| path.trim_end_matches('/'))
+        .map(|path| path.strip_suffix(".git").unwrap_or(path))
+        .is_some_and(|path| path.eq_ignore_ascii_case(repo))
+}
+
+/// Fails unless the `origin` remote of the clone in `dir` is GitHub repo `repo`.
+pub fn ensure_origin(dir: &Path, repo: &str) -> Result<()> {
+    let git_repo = Repository::open(dir)?;
+    let origin = git_repo
+        .find_remote("origin")
+        .context("clone has no origin remote")?;
+    let url = origin.url().context("origin has no URL")?;
+    ensure!(
+        is_github_repo(url, repo),
+        "{} has origin {url}, expected https://github.com/{repo}",
+        dir.display()
+    );
+    Ok(())
+}
+
 /// Clones `item` over https; forks also get an `upstream` remote, fetched from the parent.
 pub fn clone_repo(item: &RepoItem, dest: &Path, token: &str) -> Result<()> {
     let url = format!("https://github.com/{}.git", item.repo);
@@ -248,6 +272,44 @@ mod tests {
             "https://github.com/o/r"
         );
         assert_eq!(rewrite_url("git@gitlab.com:o/r"), "git@gitlab.com:o/r");
+    }
+
+    #[test]
+    fn matches_origin_urls_of_the_repo() {
+        for url in [
+            "https://github.com/Owner/Name.git",
+            "https://github.com/owner/name",
+            "https://github.com/owner/name/",
+            "git@github.com:owner/name.git",
+            "ssh://git@github.com/owner/name",
+        ] {
+            assert!(is_github_repo(url, "owner/name"), "{url}");
+        }
+        for url in [
+            "https://github.com/owner/other.git",
+            "https://github.com/other/name.git",
+            "https://github.com/owner/name.git.evil",
+            "https://gitlab.com/owner/name.git",
+            "https://github.com.evil.example/owner/name.git",
+            "/some/local/path/owner/name",
+        ] {
+            assert!(!is_github_repo(url, "owner/name"), "{url}");
+        }
+    }
+
+    #[test]
+    fn ensure_origin_rejects_a_foreign_clone() {
+        let (_, clone) = origin_and_clone();
+        git(
+            &clone,
+            &["remote", "set-url", "origin", "git@github.com:o/r.git"],
+        );
+        ensure_origin(&clone, "O/R").unwrap();
+        let err = ensure_origin(&clone, "o/other").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("expected https://github.com/o/other")
+        );
     }
 
     #[test]

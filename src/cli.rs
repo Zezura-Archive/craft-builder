@@ -53,7 +53,7 @@ struct Raw {
     /// Delete CARGO_TARGET_DIR and SCCACHE_DIR, nothing else; takes no other options.
     #[arg(long, overrides_with = "clean", conflicts_with_all = ["sync", "build", "release"])]
     clean: bool,
-    /// Hard-reset instead of fast-forward only, on GitHub and locally; discards fork commits upstream lacks.
+    /// Hard-reset instead of fast-forward only, on GitHub and locally; discards fork commits upstream lacks and local changes in existing clones.
     #[arg(short, long)]
     force: bool,
     /// Only process these apps; repeatable and comma-separated. Matches name, owner/name, or a fork's
