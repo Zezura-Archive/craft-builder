@@ -32,6 +32,8 @@ Empty values count as unset, except where noted. A value that isn't valid UTF-8 
 
 On WSL, a warning is printed when `clone_dir`, `CARGO_TARGET_DIR` or `SCCACHE_DIR` is under `/mnt/`: that's a Windows drive, where git and cargo are much slower.
 
+The sccache cache moved to `~/.cache/craft-forks/sccache`. The old one (`~/.cache/sccache`, or `$SCCACHE_DIR` if it was set) is no longer used unless you still set `SCCACHE_DIR`, and is left alone since other projects may share it. The first build after upgrading starts with an empty cache.
+
 ## Phases
 
 Each phase runs across all repos before the next starts. Libraries are cloned and synced first.
