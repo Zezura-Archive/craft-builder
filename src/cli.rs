@@ -18,7 +18,8 @@ pub struct Options {
     pub force: bool,
     /// Split on `,`, whitespace stripped, empties dropped.
     pub only: Vec<String>,
-    pub jobs: usize,
+    /// `None` when `-j` was not given.
+    pub jobs: Option<usize>,
     /// `--config` file; `None` means the default location.
     pub config: Option<PathBuf>,
 }
@@ -29,7 +30,7 @@ impl Default for Options {
             mode: Mode::Release,
             force: false,
             only: Vec::new(),
-            jobs: 1,
+            jobs: None,
             config: None,
         }
     }
@@ -50,25 +51,20 @@ struct Raw {
     /// Clone, sync, build, release, clean up (default).
     #[arg(long, overrides_with = "release", conflicts_with_all = ["sync", "build", "clean"])]
     release: bool,
-    /// Delete CARGO_TARGET_DIR and SCCACHE_DIR, nothing else; takes no other options.
+    /// Delete CARGO_TARGET_DIR and SCCACHE_DIR, nothing else; takes only --config.
     #[arg(long, overrides_with = "clean", conflicts_with_all = ["sync", "build", "release"])]
     clean: bool,
     /// Hard-reset instead of fast-forward only, on GitHub and locally; discards fork commits upstream lacks and local changes in existing clones.
     #[arg(short, long)]
     force: bool,
     /// Only process these apps; repeatable and comma-separated. Matches name, owner/name, or a fork's
-    /// upstream owner/name; unmatched names are an error. Libraries are always synced.
+    /// upstream owner/name; unmatched names are an error. Libraries are always synced; unselected apps
+    /// are skipped, but their clones and forks still serve as git dependencies.
     #[arg(long, value_name = "REPO[,REPO...]", allow_hyphen_values = true)]
     only: Vec<String>,
-    /// Clone and sync up to N repos in parallel (positive integer); builds and releases stay serial.
-    #[arg(
-        short,
-        long,
-        value_name = "N",
-        default_value = "1",
-        allow_hyphen_values = true
-    )]
-    jobs: String,
+    /// Clone and sync up to N repos in parallel (1 to 64, default 1); builds and releases stay serial.
+    #[arg(short, long, value_name = "N", allow_hyphen_values = true)]
+    jobs: Option<String>,
     /// Config file; must exist. Default: $XDG_CONFIG_HOME/craft-builder/config.toml, else
     /// ~/.config/craft-builder/config.toml.
     #[arg(short, long, value_name = "FILE")]
@@ -106,12 +102,17 @@ impl Options {
             Mode::Release
         };
 
-        let jobs = parse_jobs(&raw.jobs).ok_or_else(|| {
-            fail(format!(
-                "--jobs needs a positive integer, got '{}'.",
-                raw.jobs
-            ))
-        })?;
+        let jobs = raw
+            .jobs
+            .as_deref()
+            .map(|n| {
+                parse_jobs(n).ok_or_else(|| {
+                    fail(format!(
+                        "--jobs needs an integer from 1 to {MAX_JOBS}, got '{n}'."
+                    ))
+                })
+            })
+            .transpose()?;
 
         let only_given = !raw.only.is_empty();
         let only = split_only(&raw.only);
@@ -119,8 +120,8 @@ impl Options {
             return Err(fail("--only needs at least one repo name.".into()));
         }
 
-        if mode == Mode::Clean && (raw.force || only_given || jobs != 1 || raw.config.is_some()) {
-            return Err(fail("--clean takes no other options or arguments.".into()));
+        if mode == Mode::Clean && (raw.force || only_given || jobs.is_some()) {
+            return Err(fail("--clean takes no options except --config.".into()));
         }
 
         Ok(Self {
@@ -133,11 +134,18 @@ impl Options {
     }
 }
 
-/// Positive integer without leading zeros.
+/// Above `tokio::sync::Semaphore::MAX_PERMITS` the semaphore panics; more than this is no use anyway.
+const MAX_JOBS: usize = 64;
+
+/// Integer from 1 to [`MAX_JOBS`] without leading zeros.
 fn parse_jobs(s: &str) -> Option<usize> {
     let valid =
         s.starts_with(|c: char| ('1'..='9').contains(&c)) && s.bytes().all(|b| b.is_ascii_digit());
-    if valid { s.parse().ok() } else { None }
+    if valid {
+        s.parse().ok().filter(|&n| n <= MAX_JOBS)
+    } else {
+        None
+    }
 }
 
 fn split_only(values: &[String]) -> Vec<String> {
@@ -170,7 +178,7 @@ mod tests {
     fn default_mode_is_release() {
         let o = parse(&[]).unwrap();
         assert_eq!(o.mode, Mode::Release);
-        assert_eq!(o.jobs, 1);
+        assert_eq!(o.jobs, None);
     }
 
     #[test]
@@ -186,11 +194,21 @@ mod tests {
 
     #[test]
     fn jobs_must_be_positive_integer() {
-        assert_eq!(parse(&["-j", "4"]).unwrap().jobs, 4);
-        assert_eq!(parse(&["--jobs=8"]).unwrap().jobs, 8);
-        for bad in ["0", "-1", "abc", "01", "", "1.5"] {
+        assert_eq!(parse(&["-j", "4"]).unwrap().jobs, Some(4));
+        assert_eq!(parse(&["--jobs=8"]).unwrap().jobs, Some(8));
+        assert_eq!(parse(&["-j", "64"]).unwrap().jobs, Some(64));
+        for bad in [
+            "0",
+            "-1",
+            "abc",
+            "01",
+            "",
+            "1.5",
+            "65",
+            "99999999999999999999999",
+        ] {
             assert!(
-                msg(&["--jobs", bad]).contains("--jobs needs a positive integer"),
+                msg(&["--jobs", bad]).contains("--jobs needs an integer from 1 to 64"),
                 "{bad}"
             );
         }
@@ -208,16 +226,17 @@ mod tests {
     }
 
     #[test]
-    fn clean_takes_nothing_else() {
+    fn clean_takes_only_config() {
         assert_eq!(parse(&["--clean"]).unwrap().mode, Mode::Clean);
-        assert_eq!(parse(&["--clean", "-j", "1"]).unwrap().mode, Mode::Clean);
+        let o = parse(&["--clean", "-c", "x.toml"]).unwrap();
+        assert_eq!((o.mode, o.config), (Mode::Clean, Some("x.toml".into())));
         for args in [
             &["--clean", "-f"][..],
             &["--clean", "--only", "x"],
+            &["--clean", "-j", "1"],
             &["--clean", "-j", "2"],
-            &["--clean", "-c", "x.toml"],
         ] {
-            assert!(msg(args).contains("--clean takes no other options or arguments."));
+            assert!(msg(args).contains("--clean takes no options except --config."));
         }
     }
 

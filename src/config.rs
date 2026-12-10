@@ -134,7 +134,7 @@ impl Config {
             build: matches!(opts.mode, Mode::Build | Mode::Release),
             release: opts.mode == Mode::Release,
             force: opts.force,
-            jobs: opts.jobs,
+            jobs: opts.jobs.unwrap_or(1),
             only: opts.only.clone(),
             dest_dir: file
                 .clone_dir
