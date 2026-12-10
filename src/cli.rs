@@ -52,7 +52,7 @@ struct Raw {
     #[arg(long, overrides_with = "release", conflicts_with_all = ["sync", "build", "clean"])]
     release: bool,
     /// Delete CARGO_TARGET_DIR and SCCACHE_DIR, nothing else; takes only --config. A directory you set
-    /// yourself is removed only if it holds a CACHEDIR.TAG.
+    /// yourself is removed only if it holds a valid CACHEDIR.TAG; a symlink is never removed.
     #[arg(long, overrides_with = "clean", conflicts_with_all = ["sync", "build", "release"])]
     clean: bool,
     /// Hard-reset instead of fast-forward only, on GitHub and locally; discards fork commits upstream lacks and local changes in existing clones.

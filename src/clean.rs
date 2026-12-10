@@ -1,7 +1,8 @@
 //! `--clean` and the cleanup after a release: delete the build caches.
 
-use crate::config::Config;
+use crate::config::{CACHEDIR_SIGNATURE, Config};
 use crate::gitenv;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -71,6 +72,13 @@ fn plan(cache: &Cache, trigger: Trigger, home: &Path, cwd: &Path) -> Plan {
         println!("No {label} at {}; nothing to remove.", dir.display());
         return Plan::Nothing;
     }
+    if dir.is_symlink() {
+        eprintln!(
+            "Error: refusing to remove the {label} at {}: it is a symlink. Delete it by hand.",
+            dir.display()
+        );
+        return Plan::Refused;
+    }
     if user_set && trigger == Trigger::AfterRelease {
         eprintln!(
             "WARNING: not removing the {label} at {}: you set it, so it may be shared. Run `craft-builder --clean` or delete it by hand.",
@@ -89,14 +97,26 @@ fn plan(cache: &Cache, trigger: Trigger, home: &Path, cwd: &Path) -> Plan {
         );
         return Plan::Refused;
     }
-    if user_set && !resolved.join("CACHEDIR.TAG").is_file() {
+    if user_set && !has_cachedir_tag(&resolved) {
         eprintln!(
-            "Error: refusing to remove the {label} at {}: you set it and it has no CACHEDIR.TAG. Delete it by hand.",
+            "Error: refusing to remove the {label} at {}: you set it and it has no valid CACHEDIR.TAG. Delete it by hand.",
             resolved.display()
         );
         return Plan::Refused;
     }
     Plan::Remove(resolved)
+}
+
+/// Whether `dir/CACHEDIR.TAG` is a regular file that starts with the standard signature.
+fn has_cachedir_tag(dir: &Path) -> bool {
+    let mut start = Vec::new();
+    std::fs::File::open(dir.join("CACHEDIR.TAG"))
+        .and_then(|tag| {
+            tag.take(CACHEDIR_SIGNATURE.len() as u64)
+                .read_to_end(&mut start)
+        })
+        .is_ok()
+        && start == CACHEDIR_SIGNATURE.as_bytes()
 }
 
 fn stop_sccache_server(cfg: &Config) {
@@ -233,11 +253,37 @@ mod tests {
         assert_eq!(plan_in(&user, Trigger::Flag, &home), Plan::Refused);
         assert_eq!(plan_in(&user, Trigger::AfterRelease, &home), Plan::Nothing);
         std::fs::write(dir.join("CACHEDIR.TAG"), "").unwrap();
+        assert_eq!(plan_in(&user, Trigger::Flag, &home), Plan::Refused);
+        std::fs::write(
+            dir.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc5",
+        )
+        .unwrap();
+        assert_eq!(plan_in(&user, Trigger::Flag, &home), Plan::Refused);
+        std::fs::write(
+            dir.join("CACHEDIR.TAG"),
+            format!("{CACHEDIR_SIGNATURE}\n# x\n"),
+        )
+        .unwrap();
         assert_eq!(
             plan_in(&user, Trigger::Flag, &home),
             Plan::Remove(dir.canonicalize().unwrap())
         );
         assert_eq!(plan_in(&user, Trigger::AfterRelease, &home), Plan::Nothing);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn symlinked_cache_root_is_refused() {
+        let home = scratch("home4");
+        let (real, link) = (home.join("real"), home.join("link"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for user_set in [false, true] {
+            let plan = plan_in(&cache(&link, user_set, &[]), Trigger::Flag, &home);
+            assert_eq!(plan, Plan::Refused, "user_set={user_set}");
+        }
+        assert!(real.exists());
         std::fs::remove_dir_all(home).unwrap();
     }
 

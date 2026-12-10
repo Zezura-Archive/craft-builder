@@ -181,7 +181,9 @@ impl Config {
         self.dest_dir = writable_dir(&self.dest_dir, "destination directory")?;
         if self.build {
             self.build_dir = writable_dir(&self.build_dir, "build directory")?;
-            self.cargo_target_dir = writable_dir(&self.cargo_target_dir, "cargo target directory")?;
+            self.cargo_target_dir =
+                writable_cache_dir(&self.cargo_target_dir, "cargo target directory")?;
+            self.sccache_dir = writable_cache_dir(&self.sccache_dir, "sccache directory")?;
         }
         if std::env::var_os("WSL_DISTRO_NAME").is_some() {
             for (what, dir) in self.windows_drive_dirs() {
@@ -223,6 +225,27 @@ fn ensure_utf8_env(get: impl Fn(&str) -> Option<OsString>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// First line of a `CACHEDIR.TAG` (<https://bford.info/cachedir/>), which `--clean` requires in a directory you set.
+pub const CACHEDIR_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
+
+/// Like [`writable_dir`], and marks a directory it creates as a cache with a `CACHEDIR.TAG`.
+/// Cargo tags only the per-platform subdirectories, not their parent; a directory that already existed is left alone.
+fn writable_cache_dir(dir: &Path, what: &str) -> Result<PathBuf> {
+    let existed = dir.exists();
+    let resolved = writable_dir(dir, what)?;
+    if !existed {
+        let tag = resolved.join("CACHEDIR.TAG");
+        std::fs::write(
+            &tag,
+            format!(
+                "{CACHEDIR_SIGNATURE}\n# This directory is a cache created by craft-builder.\n"
+            ),
+        )
+        .with_context(|| format!("failed to write {}", tag.display()))?;
+    }
+    Ok(resolved)
 }
 
 fn writable_dir(dir: &Path, what: &str) -> Result<PathBuf> {
@@ -469,6 +492,20 @@ mod tests {
         assert_eq!(err, "SCCACHE_DIR is not valid UTF-8.");
         assert!(ensure_utf8_env(|k| (k == "HOME").then(|| bad.clone())).is_ok());
         assert!(ensure_utf8_env(|_| Some("/ok".into())).is_ok());
+    }
+
+    #[test]
+    fn cache_dir_is_tagged_only_when_created() {
+        let root = scratch_dir("cachetag");
+        let new = writable_cache_dir(&root.join("new/cache"), "cache").unwrap();
+        let tag = std::fs::read_to_string(new.join("CACHEDIR.TAG")).unwrap();
+        assert!(tag.starts_with(CACHEDIR_SIGNATURE), "{tag}");
+        assert!(tag.contains("craft-builder"), "{tag}");
+        let existing = writable_cache_dir(&root, "cache").unwrap();
+        assert!(!existing.join("CACHEDIR.TAG").exists());
+        let plain = writable_dir(&root.join("plain"), "dir").unwrap();
+        assert!(!plain.join("CACHEDIR.TAG").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

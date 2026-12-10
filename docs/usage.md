@@ -52,7 +52,7 @@ A fork that has diverged from upstream, an archived fork, a clone that isn't on 
 
 The cleanup after a release run removes only the default `~/.cache/craft-forks/target` and `~/.cache/craft-forks/sccache`. A directory set with `CARGO_TARGET_DIR` or `SCCACHE_DIR` may be shared with other projects, so it is skipped with a warning.
 
-`craft-builder --clean` removes both directories, and a set one only if it holds a `CACHEDIR.TAG` (cargo writes one in target dirs, so an sccache dir needs one added); otherwise delete it by hand. It accepts `--config`, so the config's `clone_dir` and `build_dir` are protected: `just clean` passes it.
+`craft-builder --clean` removes both directories, and a set one only if it holds a `CACHEDIR.TAG` with the [standard signature](https://bford.info/cachedir/). A build writes one into a cargo target or sccache directory it creates, but not into one that already exists; cargo tags only the `linux` and `windows` subdirectories of the target dir, so add a `CACHEDIR.TAG` to an existing directory you want `--clean` to remove, or delete it by hand. A cache directory that is a symlink is never removed. It accepts `--config`, so the config's `clone_dir` and `build_dir` are protected: `just clean` passes it.
 
 Neither removes a path inside or containing `clone_dir`, `build_dir` or `CRAFT_FONTS_CACHE`, nor a relative path, your home directory, the current directory, or their parents.
 
