@@ -5,6 +5,7 @@ use craft_builder::build::{self, deps};
 use craft_builder::cli::{Mode, Options};
 use craft_builder::config::Config;
 use craft_builder::context::Ctx;
+use craft_builder::git;
 use craft_builder::gitenv::GitEnv;
 use craft_builder::github::{self, access, release, repos};
 use craft_builder::repo::{self, RepoItem, RepoKind};
@@ -28,6 +29,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<ExitCode> {
+    git::set_network_timeouts()?;
     let opts = Options::parse();
     let mut cfg = Config::from_env(&opts)?;
     if opts.mode == Mode::Clean {

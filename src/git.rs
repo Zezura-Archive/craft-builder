@@ -25,6 +25,18 @@ pub fn rewrite_url(url: &str) -> String {
     url.to_owned()
 }
 
+/// libgit2 has no network timeouts by default, so a stalled fetch or clone would hang forever.
+/// Call once at startup, before any other git2 use.
+pub fn set_network_timeouts() -> Result<()> {
+    // SAFETY: these set libgit2 globals without synchronization. This runs first in `main`,
+    // before any git2 call; the tokio workers already started never touch libgit2 here.
+    unsafe {
+        git2::opts::set_server_connect_timeout_in_milliseconds(30_000)?;
+        git2::opts::set_server_timeout_in_milliseconds(120_000)?;
+    }
+    Ok(())
+}
+
 /// Credentials callback answering with `x-access-token` and the token.
 pub fn callbacks(token: &str) -> RemoteCallbacks<'_> {
     let mut cb = RemoteCallbacks::new();
