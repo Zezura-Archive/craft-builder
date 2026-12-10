@@ -1,6 +1,7 @@
 //! `--clean` and the cleanup after a release: delete the build caches.
 
 use crate::config::Config;
+use crate::gitenv;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -52,7 +53,7 @@ pub fn run(cfg: &Config, trigger: Trigger) -> bool {
     let target_plan = plan(&target, trigger, &cfg.home, &cwd);
     let sccache_plan = plan(&sccache, trigger, &cfg.home, &cwd);
     if matches!(sccache_plan, Plan::Remove(_)) {
-        stop_sccache_server(&cfg.rustc_wrapper);
+        stop_sccache_server(cfg);
     }
     let target_ok = execute(target.label, target_plan);
     let sccache_ok = execute(sccache.label, sccache_plan);
@@ -98,14 +99,17 @@ fn plan(cache: &Cache, trigger: Trigger, home: &Path, cwd: &Path) -> Plan {
     Plan::Remove(resolved)
 }
 
-fn stop_sccache_server(wrapper: &str) {
+fn stop_sccache_server(cfg: &Config) {
+    let wrapper = &cfg.rustc_wrapper;
     if Path::new(wrapper)
         .file_name()
         .is_none_or(|n| n != "sccache")
     {
         return;
     }
-    let stopped = Command::new(wrapper)
+    let mut cmd = Command::new(wrapper);
+    gitenv::apply_sccache(&mut cmd, cfg);
+    let stopped = cmd
         .arg("--stop-server")
         .stdout(Stdio::null())
         .stderr(Stdio::null())

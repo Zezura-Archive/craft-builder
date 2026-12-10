@@ -14,6 +14,20 @@ const CREDENTIAL_HELPER: &str = r#"!f() { test "$1" = get && echo username=x-acc
 /// Every variable that can carry a GitHub token to a child.
 const TOKEN_VARS: [&str; 4] = [TOKEN_VAR, "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"];
 
+/// Variables that make git log requests, which includes the `Authorization` header.
+const TRACE_VARS: [&str; 7] = [
+    "GIT_TRACE",
+    "GIT_TRACE_CURL",
+    "GIT_TRACE_PACKET",
+    "GIT_CURL_VERBOSE",
+    "GIT_TRACE2",
+    "GIT_TRACE2_EVENT",
+    "GIT_TRACE2_PERF",
+];
+
+/// craft-builder's own sccache server port, so it never shares (or stops) a server you run on the default 4226.
+const SCCACHE_SERVER_PORT: &str = "4227";
+
 /// A git child that moves fewer than `LIMIT` bytes/s for `TIME` seconds fails instead of hanging.
 const HTTP_LOW_SPEED: [(&str, &str); 2] = [
     ("GIT_HTTP_LOW_SPEED_LIMIT", "1000"),
@@ -69,8 +83,9 @@ impl GitEnv {
         env.push_config("url.https://github.com/.insteadOf", "ssh://git@github.com/");
         env.set("CARGO_TARGET_DIR", cfg.cargo_target_dir.to_string_lossy());
         env.set("RUSTC_WRAPPER", &cfg.rustc_wrapper);
-        env.set("SCCACHE_DIR", cfg.sccache_dir.to_string_lossy());
-        env.set("SCCACHE_CACHE_SIZE", &cfg.sccache_cache_size);
+        for (key, value) in sccache_vars(cfg) {
+            env.set(key, value);
+        }
         if cfg.build {
             env.set("CARGO_NET_GIT_FETCH_WITH_CLI", "true");
         }
@@ -90,7 +105,7 @@ impl GitEnv {
         }
     }
 
-    /// For git children, and `cargo fetch` (which runs no build code): the token and the env-var credential helper.
+    /// For git children, and `cargo fetch` when a git dependency is redirected to a fork: the token and the env-var credential helper.
     pub fn apply(&self, cmd: &mut Command) {
         self.apply_with(cmd, true);
     }
@@ -103,6 +118,11 @@ impl GitEnv {
     fn apply_with(&self, cmd: &mut Command, credentialed: bool) {
         for var in CLEARED.into_iter().chain(TOKEN_VARS) {
             cmd.env_remove(var);
+        }
+        if credentialed {
+            for var in TRACE_VARS {
+                cmd.env_remove(var);
+            }
         }
         cmd.envs(self.vars.iter().map(|(k, v)| (k, v)));
         cmd.env("GIT_TERMINAL_PROMPT", "0");
@@ -124,6 +144,26 @@ impl GitEnv {
             cmd.env(format!("GIT_CONFIG_VALUE_{n}"), value);
         }
     }
+}
+
+fn sccache_vars(cfg: &Config) -> [(&'static str, String); 3] {
+    [
+        (
+            "SCCACHE_DIR",
+            cfg.sccache_dir.to_string_lossy().into_owned(),
+        ),
+        ("SCCACHE_CACHE_SIZE", cfg.sccache_cache_size.clone()),
+        ("SCCACHE_SERVER_PORT", SCCACHE_SERVER_PORT.to_owned()),
+    ]
+}
+
+/// For running sccache itself (`--show-stats`, `--stop-server`): craft-builder's private server and no token,
+/// since a server it starts keeps its environment across runs.
+pub fn apply_sccache(cmd: &mut Command, cfg: &Config) {
+    for var in TOKEN_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.envs(sccache_vars(cfg));
 }
 
 /// Panics unless `cmd` removes every token variable and sets no credential helper.
@@ -223,7 +263,36 @@ mod tests {
             vars["CARGO_NET_GIT_FETCH_WITH_CLI"].as_deref(),
             Some("true")
         );
+        assert_eq!(vars["SCCACHE_SERVER_PORT"].as_deref(), Some("4227"));
         assert_eq!(vars["CRAFT_FONTS_DIR"], None);
+    }
+
+    #[test]
+    fn credentialed_children_drop_trace_vars() {
+        let vars = env_of(&base(0));
+        for var in TRACE_VARS {
+            assert_eq!(vars.get(var), Some(&None), "{var} must be removed");
+        }
+    }
+
+    #[test]
+    fn sccache_gets_the_private_server_and_no_token() {
+        let cfg = Config::from_lookup(
+            &Options::default(),
+            &Default::default(),
+            Path::new("/home/u"),
+            |_| None,
+        );
+        let mut cmd = Command::new("sccache");
+        apply_sccache(&mut cmd, &cfg);
+        assert_no_token(&cmd);
+        let vars = vars_of(|c| apply_sccache(c, &cfg));
+        assert_eq!(vars["SCCACHE_SERVER_PORT"].as_deref(), Some("4227"));
+        assert_eq!(
+            vars["SCCACHE_DIR"].as_deref(),
+            Some("/home/u/.cache/craft-forks/sccache")
+        );
+        assert_eq!(vars["SCCACHE_CACHE_SIZE"].as_deref(), Some("30G"));
     }
 
     #[test]

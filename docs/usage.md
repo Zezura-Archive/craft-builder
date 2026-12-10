@@ -25,7 +25,7 @@ Empty values count as unset, except where noted. A value that isn't valid UTF-8 
 | `CARGO_TARGET_DIR` | `~/.cache/craft-forks/target` | Cargo target dir shared by all repos. See [Cleanup](#cleanup). |
 | `RUSTC_WRAPPER` | `sccache` | Compiler wrapper. Set it empty for none. |
 | `SCCACHE_CACHE_SIZE` | `30G` | sccache's cache size limit. |
-| `SCCACHE_DIR` | `~/.cache/craft-forks/sccache` | sccache cache, kept apart from sccache's global one. See [Cleanup](#cleanup). |
+| `SCCACHE_DIR` | `~/.cache/craft-forks/sccache` | sccache cache, kept apart from sccache's global one. craft-builder's sccache runs as its own server on port 4227, so a server you run on the default port 4226 is never used or stopped. See [Cleanup](#cleanup). |
 | `CRAFT_FONTS_CACHE` | `~/.cache/craft-forks/craft-fonts` | craft-fonts checkout used by font-embedding builds. |
 | `XDG_CONFIG_HOME` | `~/.config` | Where the default [config file](#config-file) is looked for. |
 | `HOME` | none | Required. |

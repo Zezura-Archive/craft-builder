@@ -1,6 +1,7 @@
 //! Output sink, failure list and final summary.
 
 use crate::config::Config;
+use crate::gitenv;
 use std::fmt::Display;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -220,10 +221,9 @@ pub fn sccache_stats(cfg: &Config) {
         .is_some_and(|n| n == "sccache")
     {
         let _ = writeln!(io::stdout().lock());
-        let _ = Command::new(&cfg.rustc_wrapper)
-            .env("SCCACHE_DIR", &cfg.sccache_dir)
-            .arg("--show-stats")
-            .status();
+        let mut cmd = Command::new(&cfg.rustc_wrapper);
+        gitenv::apply_sccache(&mut cmd, cfg);
+        let _ = cmd.arg("--show-stats").status();
     }
 }
 
