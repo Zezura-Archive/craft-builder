@@ -1,8 +1,8 @@
 //! Token, org and fork permission checks.
 
 use crate::repo::RepoItem;
-use anyhow::{Result, bail};
-use octocrab::Octocrab;
+use anyhow::{Result, anyhow, bail};
+use octocrab::{FromResponse, Octocrab};
 use serde_json::Value;
 
 const REQUIRED_SCOPES: [&str; 3] = ["repo", "workflow", "read:org"];
@@ -32,33 +32,37 @@ fn org_access_error(org: &str, user: &str, membership: &str) -> String {
     format!("can't access org '{org}' as {user}:\n  {membership}\n{advice}\n{REFRESH_HINT}")
 }
 
-/// Check the token's scopes and org membership; return the authenticated user's login.
-pub async fn check_access(gh: &Octocrab, fork_owner: &str) -> Result<String> {
-    let user: Value = gh.get("/user", None::<&()>).await.ok().unwrap_or_default();
-    let Some(login) = user["login"].as_str().filter(|l| !l.is_empty()) else {
-        bail!("failed to look up the authenticated GitHub user.");
-    };
-
-    let query_failed = || format!("failed to query GitHub as {login}.");
-    let response = gh
-        ._get("/user")
-        .await
-        .map_err(|_| anyhow::anyhow!(query_failed()))?;
-    if !response.status().is_success() {
-        bail!(query_failed());
-    }
+/// The authenticated user and the scopes the token reports.
+async fn fetch_user(gh: &Octocrab) -> octocrab::Result<(Value, String)> {
+    let response = octocrab::map_github_error(gh._get("/user").await?).await?;
     let scopes = response
         .headers()
         .get("x-oauth-scopes")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
-        .trim();
+        .trim()
+        .to_owned();
+    Ok((Value::from_response(response).await?, scopes))
+}
+
+/// Check the token's scopes and org membership; return the authenticated user's login.
+pub async fn check_access(gh: &Octocrab, fork_owner: &str) -> Result<String> {
+    let (user, scopes) = fetch_user(gh).await.map_err(|err| {
+        anyhow!(
+            "failed to look up the authenticated GitHub user: {:#}",
+            anyhow::Error::from(err)
+        )
+    })?;
+    let Some(login) = user["login"].as_str().filter(|l| !l.is_empty()) else {
+        bail!("GitHub returned no login for the authenticated user.");
+    };
+
     if scopes.is_empty() {
         eprintln!(
             "WARNING: gh's token reports no OAuth scopes (fine-grained or app token?); skipping the scope check."
         );
     } else {
-        let missing = missing_scopes(scopes);
+        let missing = missing_scopes(&scopes);
         if !missing.is_empty() {
             bail!(
                 "gh's token is missing scope(s): {}. Fix with:\n{REFRESH_HINT}",
@@ -152,11 +156,6 @@ mod tests {
         );
         assert!(check_fork_write_access(&items[..1], "me", "O", true).is_ok());
     }
-}
-
-#[cfg(test)]
-mod scope_tests {
-    use super::*;
 
     #[test]
     fn all_scopes_present() {
