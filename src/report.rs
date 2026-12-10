@@ -183,12 +183,17 @@ pub fn exit_on_signal() -> io::Result<()> {
             _ = interrupt.recv() => 130,
             _ = terminate.recv() => 143,
         };
-        for &pgid in LIVE_GROUPS.lock().unwrap().iter() {
-            kill_group(pgid);
-        }
-        std::process::exit(code);
+        exit_killing_builds(code);
     });
     Ok(())
+}
+
+/// Kills every running timed child's process group, then exits the process with `code`.
+pub fn exit_killing_builds(code: i32) -> ! {
+    for &pgid in LIVE_GROUPS.lock().unwrap().iter() {
+        kill_group(pgid);
+    }
+    std::process::exit(code)
 }
 
 /// The last `cap` bytes read from a child's merged output.

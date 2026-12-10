@@ -350,6 +350,7 @@ dependencies = [
  "cargo_metadata",
  "clap",
  "git2",
+ "http",
  "libc",
  "octocrab",
  "regex",

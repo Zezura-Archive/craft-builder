@@ -60,6 +60,10 @@ Neither removes a path inside or containing `clone_dir`, `build_dir` or `CRAFT_F
 
 The GitHub token is the first non-empty of `GH_TOKEN`, `GITHUB_TOKEN`, or the output of `gh auth token`. No SSH key is needed. Git, and `cargo fetch` when a git dependency comes from a fork, get it through a credential helper; builds never see it. If the token comes from `GH_TOKEN` or `GITHUB_TOKEN`, craft-builder also makes its own process non-dumpable so a build can't read it from `/proc`.
 
+## Rate limits
+
+When GitHub rate-limits a request, craft-builder waits for the reset and retries, announcing the wait. If the reset is more than 5 minutes away it stops the run instead, naming the reset time; run it again after that.
+
 ## Access checks
 
 Before syncing (not for `--clean`), the tool checks the following and exits with the fix if one fails:
