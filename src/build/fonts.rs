@@ -13,6 +13,9 @@ use std::sync::LazyLock;
 
 const CRAFT_FONTS_REPO: &str = "storytold/craft-fonts";
 
+/// Written into a cache dir this tool creates, so only such a dir is ever deleted.
+const CACHE_MARKER: &str = ".craft-builder-cache";
+
 /// The craft-fonts ref `dir` releases with, from `.github/workflows/release.yml`; `None` if there is none.
 pub fn craft_fonts_ref(dir: &Path) -> Result<Option<String>> {
     let workflow = dir.join(".github/workflows/release.yml");
@@ -165,10 +168,9 @@ fn recreate(cfg: &Config, dir: &Path, synced: &Path, env: &GitEnv, log: &mut Log
         "refusing to remove craft-fonts cache at {}.",
         dir.display()
     );
-    if dir.is_dir() {
+    if dir.symlink_metadata().is_ok() {
+        ensure_removable(dir)?;
         std::fs::remove_dir_all(dir)?;
-    } else if dir.exists() {
-        std::fs::remove_file(dir)?;
     }
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
@@ -179,13 +181,33 @@ fn recreate(cfg: &Config, dir: &Path, synced: &Path, env: &GitEnv, log: &mut Log
         dir.display()
     ));
     run_git(synced, &["worktree", "prune"], env, log)?;
-    let dir = dir.to_string_lossy();
     run_git(
         synced,
-        &["worktree", "add", "--quiet", "--detach", &dir],
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            &dir.to_string_lossy(),
+        ],
         env,
         log,
-    )
+    )?;
+    std::fs::write(dir.join(CACHE_MARKER), "")
+        .with_context(|| format!("failed to mark {} as a craft-builder cache", dir.display()))
+}
+
+/// Only an empty dir or one carrying [`CACHE_MARKER`] may be deleted.
+fn ensure_removable(dir: &Path) -> Result<()> {
+    let is_empty = dir
+        .read_dir()
+        .is_ok_and(|mut entries| entries.next().is_none());
+    ensure!(
+        is_empty || dir.join(CACHE_MARKER).is_file(),
+        "{} already exists and craft-builder did not create it; remove it and run again.",
+        dir.display()
+    );
+    Ok(())
 }
 
 fn run_git(dir: &Path, args: &[&str], env: &GitEnv, log: &mut Log) -> Result<()> {
@@ -350,6 +372,28 @@ mod tests {
                     cache.display()
                 )
             );
+        }
+    }
+
+    #[test]
+    fn only_empty_or_marked_cache_dirs_are_removable() {
+        let root = std::env::temp_dir().join(format!("craft-builder-fonts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (empty, marked, foreign) = (root.join("e"), root.join("m"), root.join("f"));
+        for dir in [&empty, &marked, &foreign] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(marked.join(CACHE_MARKER), "").unwrap();
+        std::fs::write(marked.join("font.ttf"), "x").unwrap();
+        std::fs::write(foreign.join("notes.txt"), "x").unwrap();
+        let file = root.join("file");
+        std::fs::write(&file, "x").unwrap();
+        let results = [&empty, &marked, &foreign, &file].map(|d| ensure_removable(d));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(results[0].is_ok() && results[1].is_ok());
+        for err in &results[2..] {
+            let err = err.as_ref().unwrap_err().to_string();
+            assert!(err.contains("craft-builder did not create it"), "{err}");
         }
     }
 

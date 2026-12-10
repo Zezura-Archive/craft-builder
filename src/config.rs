@@ -7,8 +7,6 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-pub const CRAFT_FONTS_REPO: &str = "storytold/craft-fonts";
-
 #[derive(Clone, Debug)]
 pub struct Config {
     pub home: PathBuf,
