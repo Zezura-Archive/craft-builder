@@ -18,14 +18,36 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run().await {
+fn main() -> ExitCode {
+    hide_environment();
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("Error: can't start the async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run()) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("Error: {err:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Makes `/proc/<pid>/environ` unreadable to other processes, so a build script can't read a
+/// token that came from `GH_TOKEN` or `GITHUB_TOKEN`. Children are unaffected: `execve` resets
+/// the flag.
+#[cfg(target_os = "linux")]
+fn hide_environment() {
+    // SAFETY: `prctl(PR_SET_DUMPABLE, 0)` takes only integer arguments and touches no memory.
+    let failed = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0;
+    if failed {
+        eprintln!(
+            "WARNING: can't make this process non-dumpable: {}; the token stays readable to builds.",
+            std::io::Error::last_os_error()
+        );
     }
 }
 
