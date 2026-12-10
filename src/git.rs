@@ -37,12 +37,16 @@ pub fn set_network_timeouts() -> Result<()> {
     Ok(())
 }
 
+fn sends_token(url: &str) -> bool {
+    url.starts_with("https://github.com/")
+}
+
 /// Credentials callback answering with `x-access-token` and the token.
 pub fn callbacks(token: &str) -> RemoteCallbacks<'_> {
     let mut cb = RemoteCallbacks::new();
     let mut tried = false;
     cb.credentials(move |url, _user, _allowed| {
-        if tried || !url.starts_with("https://github.com/") {
+        if tried || !sends_token(url) {
             return Err(git2::Error::from_str(&format!(
                 "authentication failed for {url}"
             )));
@@ -53,8 +57,8 @@ pub fn callbacks(token: &str) -> RemoteCallbacks<'_> {
     cb
 }
 
-/// `gh repo clone` equivalent; forks also get an `upstream` remote.
-pub fn clone_repo(item: &RepoItem, dest: &Path, token: &str, _log: &mut Log) -> Result<()> {
+/// Clones `item` over https; forks also get an `upstream` remote, fetched from the parent.
+pub fn clone_repo(item: &RepoItem, dest: &Path, token: &str) -> Result<()> {
     let url = format!("https://github.com/{}.git", item.repo);
     let mut fetch = FetchOptions::new();
     fetch.remote_callbacks(callbacks(token));
@@ -78,13 +82,7 @@ pub fn clone_repo(item: &RepoItem, dest: &Path, token: &str, _log: &mut Log) -> 
 }
 
 /// Bring local `branch` up to date with `origin`: ff-only unless `force`; also fetches tags.
-pub fn update_local(
-    dest: &Path,
-    branch: &str,
-    force: bool,
-    token: &str,
-    _log: &mut Log,
-) -> Result<()> {
+pub fn update_local(dest: &Path, branch: &str, force: bool, token: &str) -> Result<()> {
     let repo = Repository::open(dest)?;
     fetch_all(&repo, token)?;
     fetch_tags(&repo, token)?;
@@ -252,6 +250,21 @@ mod tests {
         assert_eq!(rewrite_url("git@gitlab.com:o/r"), "git@gitlab.com:o/r");
     }
 
+    #[test]
+    fn token_goes_only_to_github_https() {
+        assert!(sends_token("https://github.com/o/r.git"));
+        for url in [
+            "http://github.com/o/r",
+            "https://github.com.evil.example/o/r",
+            "https://evilgithub.com/o/r",
+            "https://github.com@evil.example/o/r",
+            "https://example.com/github.com/o/r",
+            "git@github.com:o/r",
+        ] {
+            assert!(!sends_token(url), "{url}");
+        }
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn temp_dir() -> PathBuf {
@@ -302,7 +315,7 @@ mod tests {
     }
 
     fn update(clone: &Path, branch: &str, force: bool) -> Result<()> {
-        update_local(clone, branch, force, "tok", &mut Log::buffered())
+        update_local(clone, branch, force, "tok")
     }
 
     #[test]

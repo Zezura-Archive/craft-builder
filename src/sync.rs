@@ -44,7 +44,7 @@ pub fn clone_repo(ctx: &Ctx, item: &RepoItem, log: &mut Log) -> Result<(), Strin
 
     if !dest.exists() {
         log.out(format!("Cloning into {}...", dest.display()));
-        if let Err(err) = block_in_place(|| git::clone_repo(item, &dest, &ctx.token, log)) {
+        if let Err(err) = block_in_place(|| git::clone_repo(item, &dest, &ctx.token)) {
             log.err(format!("Error: {err:#}"));
             log.err(format!("WARNING: failed to clone {repo}"));
             let _ = std::fs::remove_dir_all(&dest);
@@ -87,8 +87,7 @@ pub async fn sync_repo(ctx: &Ctx, item: &RepoItem, log: &mut Log) -> Result<(), 
         }
     }
 
-    if let Err(err) =
-        block_in_place(|| git::update_local(&dest, branch, ctx.cfg.force, &ctx.token, log))
+    if let Err(err) = block_in_place(|| git::update_local(&dest, branch, ctx.cfg.force, &ctx.token))
     {
         log.err(format!("Error: {err:#}"));
         log.err(format!(
