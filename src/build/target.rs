@@ -4,7 +4,7 @@ use super::kind::{BuildKind, RepoBuild};
 use crate::config::Config;
 use crate::gitenv::GitEnv;
 use crate::report::{CARGO_TIMEOUT, Log};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::path::Path;
 use std::process::Command;
 
@@ -44,7 +44,17 @@ pub const WINDOWS: Target = Target {
     extra_env: &[],
 };
 
-/// Builds `dir` for `target`; for `Bin` repos copies the binary to `build_dir/<name>/<name>-<label><suffix>`.
+/// Release asset file name of `name`'s binary for `target`.
+pub fn asset_name(name: &str, target: &Target) -> String {
+    format!("{name}-{}{}", target.label, target.suffix)
+}
+
+/// Asset file names of an app's binaries, one per target.
+pub fn asset_names(name: &str) -> [String; 2] {
+    [asset_name(name, &LINUX), asset_name(name, &WINDOWS)]
+}
+
+/// Builds `dir` for `target`; for `Bin` repos copies the binary to `build_dir/<name>/` as [`asset_name`].
 pub fn build_target(
     cfg: &Config,
     env: &GitEnv,
@@ -77,15 +87,25 @@ pub fn build_target(
 
     let file = format!("{name}{}", target.suffix);
     let out = target_dir.join(target.triple).join("release").join(&file);
-    if !out.is_file() {
-        bail!("build succeeded but {} is missing.", out.display());
-    }
+    ensure_regular_file(&out)?;
     let dest_dir = cfg.build_dir.join(name);
     std::fs::create_dir_all(&dest_dir)?;
-    let dest = dest_dir.join(format!("{name}-{}{}", target.label, target.suffix));
+    let dest = dest_dir.join(asset_name(name, target));
     std::fs::copy(&out, &dest)
         .with_context(|| format!("failed to copy {} to {}", out.display(), dest.display()))?;
     log.out(format_args!("Built: {}", dest.display()));
+    Ok(())
+}
+
+/// Build code could leave a symlink to a local secret where the binary belongs.
+fn ensure_regular_file(path: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("build succeeded but {} is unreadable", path.display()))?;
+    ensure!(
+        meta.is_file(),
+        "build succeeded but {} is not a regular file.",
+        path.display()
+    );
     Ok(())
 }
 
@@ -165,6 +185,35 @@ mod tests {
     fn lib_with_default_members_has_no_workspace() {
         let args = cargo_args(&WINDOWS, BuildKind::WindowsLib, "l", false);
         assert_eq!(args[4..], ["--release", "--offline", "--locked", "--lib"]);
+    }
+
+    #[test]
+    fn asset_names_per_target() {
+        assert_eq!(
+            asset_names("app"),
+            ["app-linux-x86_64", "app-windows-x86_64.exe"]
+        );
+    }
+
+    #[test]
+    fn symlinked_artifact_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("craft-builder-target-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bin");
+        let link = dir.join("link");
+        std::fs::write(&file, "x").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let regular = ensure_regular_file(&file);
+        let linked = ensure_regular_file(&link).unwrap_err().to_string();
+        let missing = ensure_regular_file(&dir.join("none")).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        regular.unwrap();
+        assert!(linked.contains("not a regular file"), "{linked}");
+        assert!(
+            format!("{missing:#}").contains("No such file"),
+            "{missing:#}"
+        );
     }
 
     #[test]
