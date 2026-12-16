@@ -84,10 +84,24 @@
       packages =
         runtimeTools
         ++ (with pkgs; [
-          rust-analyzer
           openssl
           gh
+          # Rust
+          rust-analyzer
+          # Nix
+          nixd
+          alejandra
+          # TOML
+          tombi
+          # justfiles
+          just-lsp
           just
+          # Markdown
+          rumdl
+          # Shell
+          bash-language-server
+          shellcheck
+          shfmt
         ]);
       PKG_CONFIG_PATH = alsaPkgConfig;
     };
