@@ -39,13 +39,17 @@ The sccache cache moved to `~/.cache/craft-forks/sccache`. The old one (`~/.cach
 Each phase runs across all repos before the next starts. Libraries are cloned and synced first.
 
 1. **Clone** missing repos into `clone_dir/<name>`.
+
 2. **Sync**: fast-forward each fork's default branch on GitHub from its upstream, then the local clone from `origin`.
+
 3. **Build** each app for both targets, into `build_dir/<name>/`:
    - `<name>-linux-x86_64`
    - `<name>-windows-x86_64.exe`
 
    An app must have a `Cargo.lock` tracked by git. The crates are downloaded first (`cargo fetch --locked`) from the repo, like the build, so its `.cargo/config.toml` applies. If a git dependency comes from a fork, the fetch gets the GitHub token and runs from an empty directory instead, so that config and `rust-toolchain.toml` aren't used. Then cargo builds with `--offline --locked` and no token in its environment. A git dependency is found by parsing `Cargo.lock`; a clone whose `origin` isn't the configured repo is never used as a dependency source. A git dependency without a fork in `libraries` fails the build; add it there. Apps that embed craft-fonts also need `craft-fonts` in `libraries`.
+
 4. **Release** each built app owned by `fork_owner` and built for both targets, with tag `v<version>-forked`. A draft release, or one missing an asset, is repaired on the next run, and the tag is moved to the released commit. If several releases share the tag, the published one (else the newest draft) is used and the other drafts are deleted.
+
 5. **Cleanup**, with `--release` or the default: see [Cleanup](#cleanup).
 
 A fork that has diverged from upstream, an archived fork, a clone that isn't on the default branch, or a local clone with diverged commits is reported as failed, not overwritten (`--force` overrides the divergence cases). An existing clone whose `origin` isn't the configured repo is also a failure. Failures are listed at the end and the exit code is 1.
