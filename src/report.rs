@@ -133,10 +133,7 @@ impl Log {
 }
 
 /// Waits for `child`; after `limit` kills it, and its process group if it leads one, and fails with `TimedOut`.
-pub fn wait(child: &mut Child, limit: Option<Duration>) -> io::Result<ExitStatus> {
-    let Some(limit) = limit else {
-        return child.wait();
-    };
+pub fn wait(child: &mut Child, limit: Duration) -> io::Result<ExitStatus> {
     let deadline = Instant::now() + limit;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -160,7 +157,7 @@ pub fn wait(child: &mut Child, limit: Option<Duration>) -> io::Result<ExitStatus
 fn wait_in_group(child: &mut Child, limit: Duration) -> io::Result<ExitStatus> {
     let pgid = child.id();
     LIVE_GROUPS.lock().unwrap().push(pgid);
-    let status = wait(child, Some(limit));
+    let status = wait(child, limit);
     kill_group(pgid);
     LIVE_GROUPS.lock().unwrap().retain(|&live| live != pgid);
     status

@@ -7,7 +7,7 @@ use crate::config::Config;
 use std::fmt;
 use std::process::Command;
 
-pub const TOKEN_VAR: &str = "CRAFT_BUILDER_GH_TOKEN";
+const TOKEN_VAR: &str = "CRAFT_BUILDER_GH_TOKEN";
 
 const CREDENTIAL_HELPER: &str = r#"!f() { test "$1" = get && echo username=x-access-token && printf 'password=%s\n' "$CRAFT_BUILDER_GH_TOKEN"; }; f"#;
 

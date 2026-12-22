@@ -18,7 +18,7 @@ pub fn resolve() -> Result<String> {
         })
 }
 
-pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+fn from_env(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     ["GH_TOKEN", "GITHUB_TOKEN"]
         .iter()
         .filter_map(|k| get(k))
@@ -35,7 +35,7 @@ fn from_gh_cli() -> Option<String> {
         .spawn()
         .ok()?;
     // A token is far smaller than the pipe buffer, so waiting before reading cannot block.
-    let status = wait(&mut child, Some(GH_TIMEOUT)).ok()?;
+    let status = wait(&mut child, GH_TIMEOUT).ok()?;
     let mut token = String::new();
     child.stdout?.read_to_string(&mut token).ok()?;
     let token = token.trim().to_owned();

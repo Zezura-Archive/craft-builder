@@ -28,7 +28,7 @@ pub fn craft_fonts_ref(dir: &Path) -> Result<Option<String>> {
 }
 
 /// Finds and cleans the craft-fonts ref in workflow `text`; `workflow` is only for error messages.
-pub fn resolve_ref(text: &str, workflow: &Path) -> Result<Option<String>> {
+fn resolve_ref(text: &str, workflow: &Path) -> Result<Option<String>> {
     const VALUE: &str = r"\s*(.*\S)";
     static INPUT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(&format!(r"^\s*craft-fonts-ref:{VALUE}")).unwrap());

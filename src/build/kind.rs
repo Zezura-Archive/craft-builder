@@ -67,7 +67,7 @@ fn metadata_command(dir: &Path, env: &GitEnv) -> Command {
 
 /// `Bin` if the package named `name` has a `bin` target of that name; else `None` without library packages,
 /// `WindowsLib` if every library package declares only `windows` docs.rs targets, else `Lib`.
-pub fn classify(meta: &Metadata, name: &str) -> BuildKind {
+fn classify(meta: &Metadata, name: &str) -> BuildKind {
     let is_bin = meta
         .packages
         .iter()
