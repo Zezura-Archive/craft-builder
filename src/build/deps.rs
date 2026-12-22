@@ -85,7 +85,7 @@ pub fn prepare_git_deps(
 ) -> Result<bool> {
     let lock = dir.join("Cargo.lock");
     ensure!(
-        lock.is_file() && crate::git::is_tracked(dir, "Cargo.lock")?,
+        lock.is_file() && git::is_tracked(dir, "Cargo.lock")?,
         "{} has no Cargo.lock tracked by git; commit one so builds use the pinned dependencies.",
         dir.display()
     );
@@ -101,7 +101,7 @@ pub fn prepare_git_deps(
             continue;
         }
         if let Some(clone) = sources.local.get(&upstream) {
-            if crate::git::has_commit(clone, &sha) {
+            if git::has_commit(clone, &sha) {
                 continue;
             }
             match missing.iter_mut().find(|(d, _)| d == clone) {
@@ -127,7 +127,7 @@ pub fn prepare_git_deps(
             clone.display()
         ));
         let refs: Vec<&str> = shas.iter().map(String::as_str).collect();
-        crate::git::fetch_cli(&clone, &refs, env, log)?;
+        git::fetch_cli(&clone, &refs, env, log)?;
     }
     Ok(from_forks)
 }

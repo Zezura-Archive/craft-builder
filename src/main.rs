@@ -42,7 +42,6 @@ fn main() -> ExitCode {
 /// Makes `/proc/<pid>/environ` unreadable to other processes, so a build script can't read a
 /// token that came from `GH_TOKEN` or `GITHUB_TOKEN`. Children are unaffected: `execve` resets
 /// the flag.
-#[cfg(target_os = "linux")]
 fn hide_environment() {
     // SAFETY: `prctl(PR_SET_DUMPABLE, 0)` takes only integer arguments and touches no memory.
     let failed = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0;
