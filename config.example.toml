@@ -4,11 +4,14 @@
 # Owner of the forks; only its repos are released.
 fork_owner = "Zezura-Archive"
 
-# Synced first, never built or released.
+# Forks that apps use as git dependencies. Synced first, never built or released.
 libraries = ["craft-libs", "craft-fonts", "egui"]
 
 # Built and released.
 apps = ["filmcraft", "effectcraft"]
 
+# Where repos are cloned; created if missing.
 clone_dir = "~/repos/craft-apps/"
+
+# Where binaries go, in <name>/.
 build_dir = "~/builds/craft-apps/"

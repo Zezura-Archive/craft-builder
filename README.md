@@ -30,4 +30,4 @@ or install the built package from `./result/bin/craft-builder`. Both wrap the bi
 
 Start from [config.example.toml](config.example.toml). Run `nix run . -- --help` for the options, or `just --list` for the recipes: they read the repo's `config.toml` and pass extra options through.
 
-It needs a GitHub token (`GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth login`). The config file, environment variables, phases and access requirements are in [docs/usage.md](docs/usage.md).
+It needs a [GitHub token](docs/usage.md#token). The config file, environment variables, phases and access requirements are in [docs/usage.md](docs/usage.md).
