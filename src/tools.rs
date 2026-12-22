@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// Also accepts a path containing `/`.
-pub fn find_in_path(name: &str) -> Option<PathBuf> {
+fn find_in_path(name: &str) -> Option<PathBuf> {
     let is_exec = |p: &Path| {
         p.metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -36,4 +36,49 @@ pub fn require_commands(cfg: &Config) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, Permissions};
+
+    #[test]
+    fn a_path_must_be_an_executable_file() {
+        let dir = std::env::temp_dir().join(format!("craft-builder-tools-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tool");
+        fs::write(&file, "").unwrap();
+        let find = |p: &Path| find_in_path(p.to_str().unwrap());
+
+        fs::set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(find(&file), None);
+        fs::set_permissions(&file, Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find(&file), Some(file.clone()));
+        assert_eq!(find(&dir), None);
+        assert_eq!(find(&dir.join("missing")), None);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_bare_name_is_looked_up_in_path() {
+        assert!(find_in_path("git").is_some_and(|p| p.ends_with("git") && p.is_absolute()));
+        assert_eq!(find_in_path("craft-builder-no-such-command"), None);
+    }
+
+    #[test]
+    fn build_tools_are_required_only_when_building() {
+        let mut cfg = Config::from_lookup(
+            &Default::default(),
+            &Default::default(),
+            Path::new("/home/u"),
+            |_| None,
+        );
+        cfg.rustc_wrapper = "/nonexistent/wrapper".to_owned();
+        cfg.build = true;
+        assert!(require_commands(&cfg).is_err());
+        cfg.build = false;
+        require_commands(&cfg).unwrap();
+    }
 }
