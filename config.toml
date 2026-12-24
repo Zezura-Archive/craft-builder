@@ -21,6 +21,7 @@ apps = [
   "pdfcraft",
   "photocraft",
   "soundcraft",
+  "stencilcraft",
   "texturecraft",
   "vectorcraft",
   "wordcraft",
