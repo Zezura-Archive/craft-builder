@@ -51,13 +51,15 @@
             ./Cargo.toml
             ./Cargo.lock
             ./src
+            ./tests
           ];
         };
         cargoLock.lockFile = ./Cargo.lock;
 
         nativeBuildInputs = with pkgs; [pkg-config makeWrapper];
         buildInputs = [pkgs.openssl];
-        nativeCheckInputs = [pkgs.git];
+        # The GitHub client needs CA certificates, even for the tests' local server.
+        nativeCheckInputs = [pkgs.git pkgs.cacert];
 
         # nixpkgs forces system AWS-LC and libgit2; build the vendored ones.
         preBuild = ''
