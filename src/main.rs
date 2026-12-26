@@ -340,3 +340,58 @@ async fn release_task(
     };
     (i, log.into_buffer(), ok)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// Cloning an item without a default branch fails; one with a clone already is a success.
+    fn item(name: &str, branch: &str) -> RepoItem {
+        RepoItem {
+            repo: format!("O/{name}"),
+            is_fork: false,
+            archived: false,
+            permission: "ADMIN".into(),
+            branch: branch.into(),
+            parent: String::new(),
+            kind: RepoKind::App,
+        }
+    }
+
+    async fn clone_all(dest: &Path, jobs: usize, items: &[RepoItem]) -> (Vec<RepoItem>, Failures) {
+        let opts = Options::default();
+        let mut cfg = Config::from_lookup(&opts, &Default::default(), dest, |_| None);
+        cfg.dest_dir = dest.to_owned();
+        cfg.jobs = jobs;
+        let ctx = Arc::new(Ctx {
+            cfg,
+            gh: github::client("tok").unwrap(),
+            token: "tok".into(),
+            gh_user: "me".into(),
+        });
+        let mut failures = Failures::new();
+        let done = step_phase(&ctx, Step::Clone, items, &mut failures).await;
+        (done, failures)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn phase_keeps_list_order_and_records_failures() {
+        let dest = std::env::temp_dir().join(format!("craft-builder-main-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        for name in ["a", "c"] {
+            let clone = git2::Repository::init(dest.join(name)).unwrap();
+            let url = format!("https://github.com/O/{name}");
+            clone.remote("origin", &url).unwrap();
+        }
+        let items = [item("a", "x"), item("b", ""), item("c", "x"), item("d", "")];
+        let serial = clone_all(&dest, 1, &items).await;
+        let parallel = clone_all(&dest, 3, &items).await;
+        std::fs::remove_dir_all(&dest).unwrap();
+        for (done, failures) in [serial, parallel] {
+            assert_eq!(done, [items[0].clone(), items[2].clone()]);
+            let expected = ["O/b (no default branch)", "O/d (no default branch)"];
+            assert_eq!(failures, expected);
+        }
+    }
+}
