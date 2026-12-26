@@ -256,6 +256,7 @@ pub fn fetch_cli(dir: &Path, refs: &[&str], env: &GitEnv, log: &mut Log) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{commit, git};
 
     #[test]
     fn rewrites_ssh_urls_to_https() {
@@ -338,30 +339,6 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-            .args([
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "init.defaultBranch=main",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {out:?}");
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    }
-
-    fn commit(dir: &Path, file: &str, content: &str) {
-        std::fs::write(dir.join(file), content).unwrap();
-        git(dir, &["add", file]);
-        git(dir, &["commit", "-q", "-m", content]);
     }
 
     /// An `origin` repo with one commit on `main`, and a clone of it.

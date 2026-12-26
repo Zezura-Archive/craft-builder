@@ -17,5 +17,7 @@ pub mod github;
 pub mod repo;
 pub mod report;
 pub mod sync;
+#[cfg(test)]
+mod testing;
 pub mod token;
 pub mod tools;
