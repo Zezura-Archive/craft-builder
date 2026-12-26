@@ -224,6 +224,7 @@ mod tests {
     use super::*;
     use crate::cli::Options;
     use crate::config::Config;
+    use crate::testing;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -475,5 +476,37 @@ mod tests {
             log.contains("WARNING: not using") && log.contains("bad"),
             "{log}"
         );
+    }
+
+    #[test]
+    fn fork_without_a_clone_is_fetched_from_github() {
+        let root = testing::TempDir::new();
+        let fork = testing::fork("dep");
+        let sources = setup_rewrites(&[fork], &root, &mut env(), &mut Log::buffered());
+        assert!(sources.local.is_empty());
+        assert_eq!(sources.fork["Up/dep"], "O/dep");
+    }
+
+    #[test]
+    fn pinned_commit_missing_from_the_clone_is_fetched() {
+        let root = testing::TempDir::new();
+        let (origin, clone) = (root.join("origin"), root.join("clone"));
+        testing::init(&origin);
+        testing::commit(&origin, "a", "one");
+        testing::clone(&origin, &clone);
+        let sha = testing::commit(&origin, "a", "two");
+        assert!(!git::has_commit(&clone, &sha));
+        let mut sources = Sources::default();
+        sources.local.insert("Up/dep".into(), clone.clone());
+        let prepare = |name: &str, sha: &str| {
+            let dir = root.join(name);
+            testing::init(&dir);
+            let source = format!(r#"source = "git+https://github.com/Up/dep?rev={sha}#{sha}""#);
+            testing::commit(&dir, "Cargo.lock", &lock(&source));
+            prepare_git_deps(&sources, &dir, &env(), &mut Log::buffered())
+        };
+        prepare("app", &sha).unwrap();
+        assert!(git::has_commit(&clone, &sha));
+        assert!(prepare("broken", &"0".repeat(40)).is_err());
     }
 }

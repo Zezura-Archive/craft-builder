@@ -167,3 +167,169 @@ pub fn build_repo(
     out.releasable = built && kind == BuildKind::Bin;
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{self, TempDir};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    /// Stands in for the cross compilers and passes everything else to the real cargo.
+    /// Fails for the subcommand in `STUB_FAIL`.
+    const STUB_CARGO: &str = r#"#!/bin/sh
+case "$1" in
+zigbuild) out=x86_64-unknown-linux-gnu/release/app ;;
+xwin) out=x86_64-pc-windows-msvc/release/app.exe ;;
+*) exec "$REAL_CARGO" "$@" ;;
+esac
+[ "$1" != "$STUB_FAIL" ] || exit 1
+mkdir -p "$CARGO_TARGET_DIR/${out%/*}"
+printf '%s fonts=%s' "$1" "$CRAFT_FONTS_REQUIRED" >"$CARGO_TARGET_DIR/$out"
+"#;
+
+    /// The app crate `O/app`, cloned but without an origin.
+    struct Fixture {
+        root: TempDir,
+        cfg: Config,
+        env: GitEnv,
+        dir: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = TempDir::new();
+            let mut cfg = testing::config(&root);
+            cfg.rustc_wrapper.clear();
+            let dir = cfg.dest_dir.join("app");
+            testing::init(&dir);
+            testing::commit_app(&dir, "app");
+            let env = testing::git_env(&cfg);
+            Self {
+                root,
+                cfg,
+                env,
+                dir,
+            }
+        }
+
+        fn stub_cargo(&mut self, fail: &str) {
+            let bin = self.root.join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            // Written by a child: a write handle inherited by another test's fork would fail the exec.
+            let status = Command::new("sh")
+                .args(["-c", r#"printf %s "$2" >"$1" && chmod +x "$1""#, "sh"])
+                .arg(bin.join("cargo"))
+                .arg(STUB_CARGO)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let path = std::env::var("PATH").unwrap();
+            self.env.set("PATH", format!("{}:{path}", bin.display()));
+            self.env.set("REAL_CARGO", env!("CARGO"));
+            self.env.set("STUB_FAIL", fail);
+        }
+
+        fn build(&self) -> (BuildOutcome, String) {
+            let mut log = Log::buffered();
+            let (sources, item) = (Sources::default(), testing::fork("app"));
+            let outcome = build_repo(&self.cfg, &self.env, &sources, &item, &mut log);
+            (outcome, log.into_buffer())
+        }
+
+        fn assert_fails(&self, what: &str) {
+            let (outcome, log) = self.build();
+            let expected = [format!("O/app (build: {what})")];
+            assert_eq!(outcome.failures, expected, "{log}");
+            assert!(!outcome.releasable);
+        }
+
+        fn built(&self, asset: &str) -> Option<String> {
+            std::fs::read_to_string(self.cfg.build_dir.join("app").join(asset)).ok()
+        }
+    }
+
+    #[test]
+    fn app_is_built_for_both_targets_and_releasable() {
+        let mut app = Fixture::new();
+        app.stub_cargo("");
+        let (outcome, log) = app.build();
+        assert!(outcome.failures.is_empty(), "{log}");
+        assert!(outcome.releasable);
+        let linux = app.built("app-linux-x86_64");
+        assert_eq!(linux.as_deref(), Some("zigbuild fonts="));
+        let windows = app.built("app-windows-x86_64.exe");
+        assert_eq!(windows.as_deref(), Some("xwin fonts="));
+    }
+
+    #[test]
+    fn one_failed_target_keeps_the_other_but_is_not_releasable() {
+        let mut app = Fixture::new();
+        app.stub_cargo("xwin");
+        app.assert_fails("windows-x86_64");
+        assert!(app.built("app-linux-x86_64").is_some());
+        assert!(app.built("app-windows-x86_64.exe").is_none());
+    }
+
+    #[test]
+    fn app_with_embedded_fonts_requires_them() {
+        let mut app = Fixture::new();
+        app.stub_cargo("");
+        let workflow = ".github/workflows/release.yml";
+        testing::commit(&app.dir, workflow, "craft-fonts-ref: main");
+        app.assert_fails("craft-fonts main");
+
+        let origin = app.root.join("fonts");
+        testing::init(&origin);
+        testing::commit(&origin, "font", "one");
+        testing::clone(&origin, &app.cfg.dest_dir.join("craft-fonts"));
+        let (outcome, log) = app.build();
+        assert!(outcome.releasable, "{log}");
+        let linux = app.built("app-linux-x86_64");
+        assert_eq!(linux.as_deref(), Some("zigbuild fonts=1"));
+
+        testing::commit(&app.dir, workflow, "craft-fonts-ref: a#b");
+        app.assert_fails("craft-fonts ref");
+    }
+
+    #[test]
+    fn clone_on_another_branch_is_not_built() {
+        let app = Fixture::new();
+        testing::git(&app.dir, &["checkout", "-q", "-b", "mine"]);
+        app.assert_fails("working tree not on main");
+    }
+
+    #[test]
+    fn broken_manifest_is_not_built() {
+        let app = Fixture::new();
+        std::fs::write(app.dir.join("Cargo.toml"), "nonsense").unwrap();
+        app.assert_fails("cargo metadata");
+    }
+
+    #[test]
+    fn untracked_lock_is_not_built() {
+        let app = Fixture::new();
+        testing::git(&app.dir, &["rm", "-q", "--cached", "Cargo.lock"]);
+        app.assert_fails("git dependencies");
+    }
+
+    #[test]
+    fn repo_without_a_manifest_is_no_failure() {
+        let app = Fixture::new();
+        std::fs::remove_file(app.dir.join("Cargo.toml")).unwrap();
+        let (outcome, log) = app.build();
+        assert!(outcome.failures.is_empty() && !outcome.releasable, "{log}");
+        assert!(log.contains("sync only"), "{log}");
+    }
+
+    #[test]
+    fn private_dir_is_private_and_never_reused() {
+        let root = TempDir::new();
+        let parent = root.join("new");
+        let dir = create_private_dir(&parent, "d").unwrap();
+        let mode = dir.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let err = create_private_dir(&parent, "d").unwrap_err();
+        assert!(err.to_string().contains("remove it if it is stale"));
+    }
+}

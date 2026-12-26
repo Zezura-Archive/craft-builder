@@ -264,6 +264,7 @@ fn git_output(dir: &Path, args: &[&str], env: &GitEnv) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{self, TempDir};
     use std::path::PathBuf;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -483,5 +484,30 @@ mod tests {
             err.to_string(),
             "craft-fonts would come from upstream storytold/craft-fonts; add its fork to `libraries` in the config."
         );
+    }
+
+    #[test]
+    fn cache_follows_shas_and_branches_of_the_synced_clone() {
+        let root = TempDir::new();
+        let cfg = testing::config(&root);
+        let origin = root.join("origin");
+        testing::init(&origin);
+        let first = testing::commit(&origin, "font", "one");
+        testing::clone(&origin, &cfg.dest_dir.join("craft-fonts"));
+        let env = testing::git_env(&cfg);
+        let cache = &cfg.craft_fonts_cache;
+        let prepare = |git_ref: &str| {
+            prepare_craft_fonts(&cfg, &env, git_ref, &mut Log::buffered()).unwrap();
+            crate::git::rev_parse(cache, "HEAD").unwrap()
+        };
+
+        assert_eq!(prepare(&first), first);
+        assert!(cache.join(".craft-builder-cache").is_file());
+
+        // The branch comes from origin, even though the synced clone hasn't fetched it.
+        let second = testing::commit(&origin, "font", "two");
+        std::fs::write(cache.join("font"), "edited").unwrap();
+        assert_eq!(prepare("main"), second);
+        assert_eq!(std::fs::read_to_string(cache.join("font")).unwrap(), "two");
     }
 }
