@@ -102,6 +102,7 @@ pub async fn sync_fork(gh: &Octocrab, item: &RepoItem, force: bool) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{self, FakeGitHub};
 
     #[test]
     fn conflict_and_unprocessable_fall_back_to_ref_update() {
@@ -144,5 +145,77 @@ mod tests {
             "main branch does not exist on O/r repository"
         );
         assert_eq!(e("Bad credentials"), "Bad credentials");
+    }
+
+    const MERGE: &str = "POST /repos/O/r/merge-upstream";
+    const PARENT_HEAD: &str = "GET /repos/Up/r/git/ref/heads/main";
+    const UPDATE: &str = "PATCH /repos/O/r/git/refs/heads/main";
+
+    fn failure(message: &str) -> serde_json::Value {
+        json!({ "message": message })
+    }
+
+    async fn sync(gh: &FakeGitHub, force: bool) -> Result<(), String> {
+        sync_fork(&gh.client, &testing::fork("r"), force)
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    #[tokio::test]
+    async fn merging_upstream_is_enough_when_it_works() {
+        let gh = FakeGitHub::start(&[(MERGE, 200, json!({ "merge_type": "fast-forward" }))]);
+        assert_eq!(sync(&gh, true).await, Ok(()));
+        assert_eq!(gh.requests(), [format!(r#"{MERGE} {{"branch":"main"}}"#)]);
+    }
+
+    #[tokio::test]
+    async fn conflict_moves_the_branch_to_the_parents_head() {
+        for force in [false, true] {
+            let gh = FakeGitHub::start(&[
+                (MERGE, 409, failure("There are merge conflicts")),
+                (PARENT_HEAD, 200, json!({ "object": { "sha": "abc" } })),
+                (UPDATE, 200, json!({})),
+            ]);
+            assert_eq!(sync(&gh, force).await, Ok(()));
+            let body = json!({ "sha": "abc", "force": force });
+            assert_eq!(gh.requests()[2], format!("{UPDATE} {body}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn diverged_fork_is_reported() {
+        let gh = FakeGitHub::start(&[
+            (MERGE, 422, failure("conflict")),
+            (PARENT_HEAD, 200, json!({ "object": { "sha": "abc" } })),
+            (UPDATE, 422, failure("Update is not a fast forward")),
+        ]);
+        let err = sync(&gh, false).await.unwrap_err();
+        assert!(err.contains("diverging changes"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn parent_without_a_sha_leaves_the_fork_alone() {
+        let gh = FakeGitHub::start(&[
+            (MERGE, 409, failure("conflict")),
+            (PARENT_HEAD, 200, json!({})),
+        ]);
+        let err = sync(&gh, true).await.unwrap_err();
+        assert!(err.contains("no sha for main of Up/r"), "{err}");
+        assert_eq!(gh.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn other_failures_never_touch_the_branch() {
+        let no_scope = "refusing to allow an OAuth App to create or update workflow \
+                        `.github/workflows/x.yml` without `workflow` scope";
+        for (status, message, expected) in [
+            (422, no_scope, "lacks the `workflow` scope"),
+            (404, "Not Found", "Not Found"),
+        ] {
+            let gh = FakeGitHub::start(&[(MERGE, status, failure(message))]);
+            let err = sync(&gh, true).await.unwrap_err();
+            assert!(err.contains(expected), "{err}");
+            assert_eq!(gh.requests().len(), 1);
+        }
     }
 }

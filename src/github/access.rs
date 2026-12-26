@@ -127,6 +127,8 @@ pub fn check_fork_write_access(
 mod tests {
     use super::*;
     use crate::repo::RepoKind;
+    use crate::testing::{FakeGitHub, Reply};
+    use serde_json::json;
 
     fn fork(repo: &str, permission: &str) -> RepoItem {
         RepoItem {
@@ -184,5 +186,70 @@ mod tests {
         );
         let restricted = org_access_error("O", "me", "OAuth App access restrictions");
         assert!(restricted.contains("Approve GitHub CLI for the org"));
+    }
+
+    const SCOPES: &str = "repo, workflow, read:org";
+    const MEMBERSHIP: &str = "GET /user/memberships/orgs/O";
+
+    fn user() -> Reply<'static> {
+        ("GET /user", 200, json!({ "login": "Me" }))
+    }
+
+    async fn access(gh: &FakeGitHub, owner: &str) -> Result<String, String> {
+        check_access(&gh.client, owner)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    #[tokio::test]
+    async fn own_account_needs_no_membership() {
+        let gh = FakeGitHub::with_scopes(SCOPES, &[user()]);
+        assert_eq!(access(&gh, "mE").await, Ok("Me".into()));
+        assert_eq!(gh.requests(), ["GET /user"]);
+    }
+
+    #[tokio::test]
+    async fn org_membership_must_be_active() {
+        let member = |state| (MEMBERSHIP, 200, json!({ "state": state }));
+        let gh = FakeGitHub::with_scopes(SCOPES, &[user(), member("active")]);
+        assert_eq!(access(&gh, "O").await, Ok("Me".into()));
+        let gh = FakeGitHub::with_scopes(SCOPES, &[user(), member("pending")]);
+        let err = access(&gh, "O").await.unwrap_err();
+        assert!(err.contains("'pending', not active"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn unreadable_membership_is_an_org_access_error() {
+        let denied = (MEMBERSHIP, 403, json!({ "message": "restricted" }));
+        let gh = FakeGitHub::with_scopes(SCOPES, &[user(), denied]);
+        let err = access(&gh, "O").await.unwrap_err();
+        let expected = "can't access org 'O' as Me:\n  gh: restricted (HTTP 403)";
+        assert!(err.starts_with(expected), "{err}");
+    }
+
+    #[tokio::test]
+    async fn missing_scope_stops_before_the_membership_check() {
+        let gh = FakeGitHub::with_scopes("repo, read:org", &[user()]);
+        let err = access(&gh, "O").await.unwrap_err();
+        assert!(err.contains("missing scope(s): workflow"), "{err}");
+        assert_eq!(gh.requests(), ["GET /user"]);
+    }
+
+    #[tokio::test]
+    async fn token_without_reported_scopes_skips_the_scope_check() {
+        let gh = FakeGitHub::start(&[user()]);
+        assert_eq!(access(&gh, "Me").await, Ok("Me".into()));
+    }
+
+    #[tokio::test]
+    async fn rejected_token_or_missing_login_is_an_error() {
+        let bad = ("GET /user", 401, json!({ "message": "Bad credentials" }));
+        let err = access(&FakeGitHub::start(&[bad]), "O").await.unwrap_err();
+        assert!(err.contains("Bad credentials"), "{err}");
+        let nameless = ("GET /user", 200, json!({ "login": null }));
+        let err = access(&FakeGitHub::start(&[nameless]), "O")
+            .await
+            .unwrap_err();
+        assert!(err.contains("no login"), "{err}");
     }
 }

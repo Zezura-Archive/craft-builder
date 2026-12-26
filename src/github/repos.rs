@@ -109,6 +109,7 @@ pub async fn read_repos(gh: &Octocrab, cfg: &Config) -> Result<Vec<RepoItem>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::FakeGitHub;
     use serde_json::{Value, json};
 
     fn parse(nodes: Value) -> Vec<RepoItem> {
@@ -216,6 +217,47 @@ mod tests {
                 classify(n, RepoKind::App).is_err(),
                 "{repo} {parent} {branch}"
             );
+        }
+    }
+
+    const GRAPHQL: &str = "POST /graphql";
+
+    fn listed() -> Config {
+        let mut cfg = crate::testing::config(std::path::Path::new("/nowhere"));
+        cfg.fork_owner = "Me".into();
+        cfg.apps = vec!["app".into()];
+        cfg.libraries = vec!["lib".into()];
+        cfg
+    }
+
+    fn found(name: &str) -> Value {
+        let repository = node(&format!("Me/{name}"), &format!("Up/{name}"), "main");
+        json!({ "data": { "repository": repository } })
+    }
+
+    #[tokio::test]
+    async fn reads_libraries_before_apps() {
+        let gh = FakeGitHub::start(&[(GRAPHQL, 200, found("lib")), (GRAPHQL, 200, found("app"))]);
+        let items = read_repos(&gh.client, &listed()).await.unwrap();
+        let read: Vec<_> = items.iter().map(|i| (i.name(), i.kind)).collect();
+        assert_eq!(read, [("lib", RepoKind::Library), ("app", RepoKind::App)]);
+        for (request, name) in gh.requests().iter().zip(["lib", "app"]) {
+            let body: Value = serde_json::from_str(&request[GRAPHQL.len()..]).unwrap();
+            assert_eq!(body["variables"], json!({ "owner": "Me", "name": name }));
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_or_unreadable_repo_is_an_error() {
+        let missing = json!({ "data": { "repository": null } });
+        let denied = json!({ "data": null, "errors": [{ "message": "no access" }] });
+        for (reply, expected) in [
+            (missing, "repo Me/lib not found."),
+            (denied, "cannot read repo Me/lib: "),
+        ] {
+            let gh = FakeGitHub::start(&[(GRAPHQL, 200, reply)]);
+            let err = read_repos(&gh.client, &listed()).await.unwrap_err();
+            assert!(err.to_string().starts_with(expected), "{err}");
         }
     }
 }

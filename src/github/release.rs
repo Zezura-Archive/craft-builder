@@ -307,6 +307,9 @@ pub async fn release_repo(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build::target::Staging;
+    use crate::config::Config;
+    use crate::testing::{self, FakeGitHub, Reply, TempDir};
 
     #[test]
     fn notes_text_is_verbatim() {
@@ -407,5 +410,255 @@ mod tests {
         assert_eq!(target_of(&commit).unwrap(), Target::Commit("c1".into()));
         assert_eq!(target_of(&tag).unwrap(), Target::Tag("t1".into()));
         assert!(target_of(&json!({})).is_err());
+    }
+
+    const RELEASES: &str = "GET /repos/O/app/releases?per_page=100&page=1";
+    const CREATE: &str = "POST /repos/O/app/releases";
+    const RELEASE: &str = "GET /repos/O/app/releases/7";
+    const EDIT: &str = "PATCH /repos/O/app/releases/7";
+    const TAG: &str = "GET /repos/O/app/git/ref/tags/v1.2.3-forked";
+    const CREATE_TAG: &str = "POST /repos/O/app/git/refs";
+    const MOVE_TAG: &str = "PATCH /repos/O/app/git/refs/tags/v1.2.3-forked";
+    const UPLOAD_LINUX: &str = "POST /upload?name=app-linux-x86_64";
+    const UPLOAD_WINDOWS: &str = "POST /upload?name=app-windows-x86_64.exe";
+
+    fn commit_ref(sha: &str) -> Value {
+        json!({ "object": { "type": "commit", "sha": sha } })
+    }
+
+    fn failure(message: &str) -> Value {
+        json!({ "message": message })
+    }
+
+    /// The full release object octocrab reads before each upload.
+    fn release_model() -> Value {
+        json!({
+            "url": "{base}/r", "html_url": "{base}/r", "assets_url": "{base}/r",
+            "upload_url": "{base}/upload{?name,label}", "id": 7, "node_id": "n",
+            "tag_name": "v1.2.3-forked", "target_commitish": "main",
+            "draft": true, "prerelease": false, "assets": [],
+        })
+    }
+
+    fn uploaded_asset() -> Value {
+        json!({
+            "url": "{base}/a", "browser_download_url": "{base}/a", "id": 1, "node_id": "n",
+            "name": "a", "state": "uploaded", "content_type": "application/octet-stream",
+            "size": 1, "download_count": 0,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        })
+    }
+
+    fn uploads() -> [Reply<'static>; 4] {
+        [
+            (RELEASE, 200, release_model()),
+            (UPLOAD_LINUX, 201, uploaded_asset()),
+            (RELEASE, 200, release_model()),
+            (UPLOAD_WINDOWS, 201, uploaded_asset()),
+        ]
+    }
+
+    /// A pushed clone of an app crate, and its two built assets.
+    struct App {
+        root: TempDir,
+        cfg: Config,
+        sha: String,
+    }
+
+    impl App {
+        fn new() -> Self {
+            let root = TempDir::new();
+            let cfg = testing::config(&root);
+            let origin = root.join("origin");
+            testing::init(&origin);
+            testing::commit_app(&origin, "app");
+            testing::clone(&origin, &cfg.dest_dir.join("app"));
+            let sha = testing::git(&origin, &["rev-parse", "HEAD"]);
+            let built = cfg.build_dir.join("app");
+            std::fs::create_dir_all(&built).unwrap();
+            for name in asset_names("app") {
+                std::fs::write(built.join(&name), format!("data of {name}")).unwrap();
+            }
+            Self { root, cfg, sha }
+        }
+
+        async fn release(&self, gh: &FakeGitHub) -> (Result<(), String>, String) {
+            let staging = Staging::create(&self.root.join("cache")).unwrap();
+            let assets = staging.stage(&self.cfg.build_dir, "app").unwrap();
+            let (ctx, env) = (gh.ctx(self.cfg.clone()), testing::git_env(&self.cfg));
+            let mut log = Log::buffered();
+            let result = release_repo(&ctx, &env, &testing::fork("app"), &assets, &mut log).await;
+            (
+                result.map(drop).map_err(|e| format!("{e:#}")),
+                log.into_buffer(),
+            )
+        }
+    }
+
+    /// The requests without their bodies.
+    fn routes(gh: &FakeGitHub) -> Vec<String> {
+        gh.requests()
+            .iter()
+            .map(|r| r.splitn(3, ' ').take(2).collect::<Vec<_>>().join(" "))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_release_is_published_only_after_its_assets_and_tag() {
+        let app = App::new();
+        let mut replies = vec![
+            (RELEASES, 200, json!([])),
+            (TAG, 404, failure("Not Found")),
+            (CREATE, 201, json!({ "id": 7, "draft": true, "assets": [] })),
+            (EDIT, 200, json!({})),
+            (CREATE_TAG, 201, json!({})),
+            (EDIT, 200, json!({})),
+        ];
+        replies.extend(uploads());
+        let gh = FakeGitHub::start(&replies);
+
+        let (result, log) = app.release(&gh).await;
+
+        assert_eq!(result, Ok(()));
+        assert!(log.contains("Released: https://github.com/O/app/releases/tag/v1.2.3-forked"));
+        let upload = [RELEASE, UPLOAD_LINUX, RELEASE, UPLOAD_WINDOWS];
+        let before = [RELEASES, TAG, CREATE];
+        let after = [EDIT, CREATE_TAG, EDIT];
+        assert_eq!(routes(&gh), [&before[..], &upload, &after].concat());
+        let requests = gh.requests();
+        assert!(requests[2].contains(r#""draft":true"#), "{}", requests[2]);
+        assert!(requests[4].ends_with(" data of app-linux-x86_64"));
+        assert!(requests[6].ends_with(" data of app-windows-x86_64.exe"));
+        let tag = json!({ "ref": "refs/tags/v1.2.3-forked", "sha": app.sha });
+        assert_eq!(requests[8], format!("{CREATE_TAG} {tag}"));
+        assert_eq!(requests[9], format!(r#"{EDIT} {{"draft":false}}"#));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outdated_release_is_repaired_in_place() {
+        let app = App::new();
+        let published = json!({
+            "id": 7, "draft": false, "tag_name": "v1.2.3-forked",
+            "assets": [{ "id": 11, "name": "app-linux-x86_64", "state": "uploaded" }],
+        });
+        let duplicate = json!({ "id": 8, "draft": true, "tag_name": "v1.2.3-forked" });
+        let delete_draft = "DELETE /repos/O/app/releases/8";
+        let delete_asset = "DELETE /repos/O/app/releases/assets/11";
+        let mut replies = vec![
+            (RELEASES, 200, json!([duplicate, published])),
+            (delete_draft, 204, json!({})),
+            (TAG, 200, commit_ref("old")),
+            (delete_asset, 204, json!({})),
+            (EDIT, 200, json!({})),
+            (MOVE_TAG, 200, json!({})),
+        ];
+        replies.extend(uploads());
+        let gh = FakeGitHub::start(&replies);
+
+        let (result, _) = app.release(&gh).await;
+
+        assert_eq!(result, Ok(()));
+        let upload = [RELEASE, UPLOAD_LINUX, RELEASE, UPLOAD_WINDOWS];
+        let before = [RELEASES, delete_draft, TAG, delete_asset];
+        let after = [EDIT, MOVE_TAG];
+        assert_eq!(routes(&gh), [&before[..], &upload, &after].concat());
+        let moved = json!({ "sha": app.sha, "force": true });
+        assert_eq!(gh.requests()[9], format!("{MOVE_TAG} {moved}"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_upload_leaves_the_tag_and_draft_untouched() {
+        let app = App::new();
+        let gh = FakeGitHub::start(&[
+            (RELEASES, 200, json!([])),
+            (TAG, 200, commit_ref("old")),
+            (CREATE, 201, json!({ "id": 7, "draft": true, "assets": [] })),
+            (RELEASE, 200, release_model()),
+            (UPLOAD_LINUX, 500, failure("boom")),
+        ]);
+        let err = app.release(&gh).await.0.unwrap_err();
+        assert!(err.contains("failed to upload app-linux-x86_64"), "{err}");
+        assert_eq!(routes(&gh).last().unwrap(), UPLOAD_LINUX);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unpushed_commit_is_not_released() {
+        let app = App::new();
+        testing::commit(&app.cfg.dest_dir.join("app"), "local", "local");
+        let gh = FakeGitHub::start(&[]);
+        let err = app.release(&gh).await.0.unwrap_err();
+        assert!(err.contains("not releasing an unpushed build"), "{err}");
+        assert!(gh.requests().is_empty());
+    }
+
+    #[test]
+    fn released_package_must_be_named_like_the_repo() {
+        let app = App::new();
+        let mut item = testing::fork("app");
+        item.repo = "O/other".into();
+        let dir = app.cfg.dest_dir.join("app");
+        let Err(err) = local_state(&dir, &testing::git_env(&app.cfg), &item) else {
+            panic!("package 'other' found");
+        };
+        assert!(err.to_string().starts_with("no package 'other'"), "{err}");
+    }
+
+    fn full_page() -> Value {
+        vec![json!({ "id": 1, "tag_name": "other" }); 100].into()
+    }
+
+    #[tokio::test]
+    async fn release_is_found_on_a_later_page() {
+        let page = json!([{ "id": 5, "tag_name": "v1" }, { "id": 6, "tag_name": "other" }]);
+        let gh = FakeGitHub::start(&[
+            (RELEASES, 200, full_page()),
+            ("GET /repos/O/app/releases?per_page=100&page=2", 200, page),
+        ]);
+        let found = find_releases(&gh.client, "O/app", "v1").await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["id"], 5);
+    }
+
+    #[tokio::test]
+    async fn giving_up_the_search_is_an_error_not_a_missing_release() {
+        let pages: Vec<String> = (1..=10)
+            .map(|n| format!("GET /repos/O/app/releases?per_page=100&page={n}"))
+            .collect();
+        let replies: Vec<Reply> = pages
+            .iter()
+            .map(|route| (route.as_str(), 200, full_page()))
+            .collect();
+        let gh = FakeGitHub::start(&replies);
+        let err = find_releases(&gh.client, "O/app", "v1").await.unwrap_err();
+        assert!(err.to_string().contains("newest 1000 releases"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn annotated_tag_is_peeled_to_its_commit() {
+        let annotated = json!({ "object": { "type": "tag", "sha": "t1" } });
+        let gh = FakeGitHub::start(&[
+            (TAG, 200, annotated),
+            ("GET /repos/O/app/git/tags/t1", 200, commit_ref("c1")),
+        ]);
+        let sha = remote_tag_commit(&gh.client, "O/app", "v1.2.3-forked").await;
+        assert_eq!(sha.unwrap().as_deref(), Some("c1"));
+    }
+
+    #[tokio::test]
+    async fn only_a_404_means_the_tag_is_absent() {
+        let lookup = async |status| {
+            let gh = FakeGitHub::start(&[(TAG, status, failure("x"))]);
+            remote_tag_commit(&gh.client, "O/app", "v1.2.3-forked").await
+        };
+        assert_eq!(lookup(404).await.unwrap(), None);
+        assert!(lookup(500).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn correct_tag_is_not_touched() {
+        let gh = FakeGitHub::start(&[]);
+        let result = point_tag_at(&gh.client, "O/app", "v1", Some("c1"), "c1").await;
+        result.unwrap();
+        assert!(gh.requests().is_empty());
     }
 }
