@@ -149,6 +149,9 @@ pub async fn sync_repo(ctx: &Ctx, item: &RepoItem, log: &mut Log) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{self, FakeGitHub, TempDir};
+    use serde_json::json;
+    use std::path::PathBuf;
 
     #[test]
     fn only_a_partial_clone_is_removed() {
@@ -170,5 +173,105 @@ mod tests {
         for err in errors {
             assert!(err.contains("is not a partial clone"), "{err}");
         }
+    }
+
+    /// A context whose clone `r` tracks a local origin; returns that origin and the clone too.
+    fn cloned(root: &TempDir, gh: &FakeGitHub) -> (Ctx, PathBuf, PathBuf) {
+        let ctx = gh.ctx(testing::config(root));
+        let (origin, clone) = (root.join("origin"), ctx.cfg.dest_dir.join("r"));
+        testing::init(&origin);
+        testing::commit(&origin, "a", "one");
+        testing::clone(&origin, &clone);
+        (ctx, origin, clone)
+    }
+
+    async fn sync(ctx: &Ctx, item: &RepoItem) -> Result<(), String> {
+        sync_repo(ctx, item, &mut Log::buffered()).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sync_updates_the_fork_then_the_clone() {
+        let root = TempDir::new();
+        let gh = FakeGitHub::start(&[("POST /repos/O/r/merge-upstream", 200, json!({}))]);
+        let (ctx, origin, clone) = cloned(&root, &gh);
+        let sha = testing::commit(&origin, "b", "two");
+        assert_eq!(sync(&ctx, &testing::fork("r")).await, Ok(()));
+        assert_eq!(git::rev_parse(&clone, "HEAD").unwrap(), sha);
+        assert_eq!(gh.requests().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn non_fork_is_only_updated_locally() {
+        let root = TempDir::new();
+        let gh = FakeGitHub::start(&[]);
+        let (ctx, origin, clone) = cloned(&root, &gh);
+        let sha = testing::commit(&origin, "b", "two");
+        let mut item = testing::fork("r");
+        item.is_fork = false;
+        assert_eq!(sync(&ctx, &item).await, Ok(()));
+        assert_eq!(git::rev_parse(&clone, "HEAD").unwrap(), sha);
+        assert!(gh.requests().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_github_sync_leaves_the_clone_alone() {
+        let root = TempDir::new();
+        let gh = FakeGitHub::start(&[]);
+        let (ctx, origin, clone) = cloned(&root, &gh);
+        let old = git::rev_parse(&clone, "HEAD").unwrap();
+        testing::commit(&origin, "b", "two");
+        let result = sync(&ctx, &testing::fork("r")).await;
+        assert_eq!(result, Err("O/r (GitHub sync)".into()));
+        assert_eq!(git::rev_parse(&clone, "HEAD").unwrap(), old);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn archived_fork_is_not_synced() {
+        let root = TempDir::new();
+        let gh = FakeGitHub::start(&[]);
+        let ctx = gh.ctx(testing::config(&root));
+        let mut item = testing::fork("r");
+        item.archived = true;
+        let result = sync(&ctx, &item).await;
+        assert_eq!(result, Err("O/r (archived on GitHub)".into()));
+        assert!(gh.requests().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn diverged_clone_fails_unless_forced() {
+        let root = TempDir::new();
+        let merge = ("POST /repos/O/r/merge-upstream", 200, json!({}));
+        let gh = FakeGitHub::start(&[merge.clone(), merge]);
+        let (mut ctx, origin, clone) = cloned(&root, &gh);
+        testing::commit(&clone, "local", "local");
+        let sha = testing::commit(&origin, "b", "two");
+        let item = testing::fork("r");
+        assert_eq!(sync(&ctx, &item).await, Err("O/r (local update)".into()));
+        ctx.cfg.force = true;
+        assert_eq!(sync(&ctx, &item).await, Ok(()));
+        assert_eq!(git::rev_parse(&clone, "HEAD").unwrap(), sha);
+    }
+
+    #[tokio::test]
+    async fn existing_destination_must_be_a_clone_of_the_repo() {
+        let root = TempDir::new();
+        let ctx = FakeGitHub::start(&[]).ctx(testing::config(&root));
+        let dest = &ctx.cfg.dest_dir;
+        for (name, origin) in [("ours", "O/ours"), ("theirs", "Else/theirs")] {
+            testing::init(&dest.join(name));
+            let url = format!("https://github.com/{origin}.git");
+            testing::git(&dest.join(name), &["remote", "add", "origin", &url]);
+        }
+        let plain = dest.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let clone = |item: &RepoItem| clone_repo(&ctx, item, &mut Log::buffered());
+        assert_eq!(clone(&testing::fork("ours")), Ok(()));
+        let foreign = clone(&testing::fork("theirs"));
+        assert_eq!(foreign, Err("O/theirs (unexpected origin)".into()));
+        let not_git = format!("O/plain (not a git repo: {})", plain.display());
+        assert_eq!(clone(&testing::fork("plain")), Err(not_git));
+        let mut empty = testing::fork("empty");
+        empty.branch.clear();
+        assert_eq!(clone(&empty), Err("O/empty (no default branch)".into()));
     }
 }
