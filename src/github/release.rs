@@ -3,23 +3,31 @@
 use crate::build::kind::read_metadata;
 use crate::build::target::{Asset, asset_names, read_staged};
 use crate::context::Ctx;
-use crate::git::rev_parse;
+use crate::git::{rev_parse, uncommitted_paths};
 use crate::gitenv::GitEnv;
+use crate::github::Clients;
 use crate::repo::RepoItem;
 use crate::report::Log;
 use anyhow::{Context, Result, bail, ensure};
+use bytes::Bytes;
 use octocrab::Octocrab;
+use octocrab::models::AssetId;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const RELEASES_PER_PAGE: usize = 100;
 const MAX_RELEASES: usize = 1000;
 
+/// Asset with the checksums of the others, in the format `sha256sum --check` reads.
+const CHECKSUMS: &str = "SHA256SUMS";
+
 fn release_notes(name: &str, version: &str, branch: &str, sha: &str) -> String {
     format!(
         "Automated build of `{name}` {version} from {branch}@{sha}.\n\n\
          - `{name}-linux-x86_64`: x86_64-unknown-linux-gnu, glibc 2.35\n\
-         - `{name}-windows-x86_64.exe`: x86_64-pc-windows-msvc"
+         - `{name}-windows-x86_64.exe`: x86_64-pc-windows-msvc\n\
+         - `{CHECKSUMS}`: checksums, for `sha256sum --check --ignore-missing {CHECKSUMS}`"
     )
 }
 
@@ -113,6 +121,11 @@ fn release_assets(release: &Value) -> &[Value] {
     release["assets"].as_array().map_or(&[][..], Vec::as_slice)
 }
 
+fn expected_assets(name: &str) -> [String; 3] {
+    let [linux, windows] = asset_names(name);
+    [linux, windows, CHECKSUMS.into()]
+}
+
 /// What `release_repo` has to do for a tag, given what GitHub already holds.
 #[derive(Debug, PartialEq)]
 enum Action {
@@ -122,51 +135,95 @@ enum Action {
     Skip,
 }
 
-/// A release is done only when it is published, carries every expected asset fully uploaded,
-/// and its tag points at the commit being released.
+/// Name an asset is uploaded under until it replaces the live one.
+fn pending_name(name: &str) -> String {
+    format!("{name}.new")
+}
+
+/// A release is done only when it is published, carries every expected asset fully uploaded and no
+/// pending one, and its tag points at the commit being released.
 fn plan(release: Option<Value>, expected: &[String], tag_sha: Option<&str>, sha: &str) -> Action {
     let Some(release) = release else {
         return Action::Create;
     };
-    let uploaded = |name: &String| {
-        release_assets(&release)
+    let assets = release_assets(&release);
+    let done = |name: &String| {
+        assets
             .iter()
             .any(|a| a["name"] == name.as_str() && a["state"] == "uploaded")
+            && !assets.iter().any(|a| a["name"] == pending_name(name))
     };
-    if release["draft"] == false && tag_sha == Some(sha) && expected.iter().all(uploaded) {
+    if release["draft"] == false && tag_sha == Some(sha) && expected.iter().all(done) {
         Action::Skip
     } else {
         Action::Update(release)
     }
 }
 
-/// Replaces any same-named asset of release `id` (`existing` lists its current ones), reading each
-/// staged asset into memory only for its own upload.
+/// Replaces the assets of release `id` (`existing` lists its current ones). The live ones are touched
+/// only once every new one is uploaded under its [`pending_name`].
 async fn upload_assets(
-    gh: &Octocrab,
+    gh: &Clients,
     item: &RepoItem,
     id: u64,
     existing: &[Value],
     assets: &[Asset],
 ) -> Result<()> {
-    let releases = gh.repos(item.owner(), item.name());
+    let mut uploaded = Vec::new();
+    let mut checksums = String::new();
     for (name, file) in assets {
-        for asset in existing.iter().filter(|a| a["name"] == name.as_str()) {
-            let asset_id = asset["id"].as_u64().context("asset has no id")?;
-            delete(
-                gh,
-                format!("/repos/{}/releases/assets/{asset_id}", item.repo),
-            )
-            .await?;
-        }
+        // Read one at a time, so only one is in memory.
         let data = tokio::task::block_in_place(|| read_staged(file))
             .with_context(|| format!("can't read the staged {name}"))?;
-        releases
-            .releases()
-            .upload_asset(id, name, data)
-            .send()
+        checksums += &format!("{:x}  {name}\n", Sha256::digest(&data));
+        let asset_id = upload_pending(gh, item, id, existing, name, data).await?;
+        uploaded.push((name.as_str(), asset_id));
+    }
+    let asset_id = upload_pending(gh, item, id, existing, CHECKSUMS, checksums.into()).await?;
+    uploaded.push((CHECKSUMS, asset_id));
+
+    for (name, asset_id) in uploaded {
+        delete_assets(gh, &item.repo, existing, name).await?;
+        let _: Value = gh
+            .patch(
+                format!("/repos/{}/releases/assets/{asset_id}", item.repo),
+                Some(&json!({ "name": name })),
+            )
             .await
-            .with_context(|| format!("failed to upload {name}"))?;
+            .with_context(|| format!("failed to rename the uploaded {name}"))?;
+    }
+    Ok(())
+}
+
+/// Uploads `data` to release `id` under the [`pending_name`] of `name`, replacing a leftover one.
+async fn upload_pending(
+    gh: &Clients,
+    item: &RepoItem,
+    id: u64,
+    existing: &[Value],
+    name: &str,
+    data: Bytes,
+) -> Result<AssetId> {
+    let pending = pending_name(name);
+    delete_assets(gh, &item.repo, existing, &pending).await?;
+    let asset = gh
+        .uploads
+        .repos(item.owner(), item.name())
+        .releases()
+        .upload_asset(id, &pending, data)
+        .send()
+        .await
+        .with_context(|| format!("failed to upload {name}"))?;
+    Ok(asset.id)
+}
+
+/// Deletes those of the `existing` assets that are named `name`.
+async fn delete_assets(gh: &Octocrab, repo: &str, existing: &[Value], name: &str) -> Result<()> {
+    for asset in existing.iter().filter(|a| a["name"] == name) {
+        let id = asset["id"].as_u64().context("asset has no id")?;
+        delete(gh, format!("/repos/{repo}/releases/assets/{id}"))
+            .await
+            .with_context(|| format!("failed to delete the old asset {name}"))?;
     }
     Ok(())
 }
@@ -204,8 +261,21 @@ async fn point_tag_at(
     Ok(())
 }
 
-/// Version of the app and the commit to release; HEAD must equal `origin/<branch>`.
-fn local_state(dir: &Path, env: &GitEnv, item: &RepoItem) -> Result<(String, String)> {
+/// What a clone holds: the app's version and commit.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub version: String,
+    pub sha: String,
+}
+
+impl Snapshot {
+    pub fn tag(&self) -> String {
+        format!("v{}-forked", self.version)
+    }
+}
+
+/// The snapshot to release; HEAD must equal `origin/<branch>`, with nothing uncommitted.
+pub fn snapshot(dir: &Path, env: &GitEnv, item: &RepoItem) -> Result<Snapshot> {
     let (name, branch) = (item.name(), &item.branch);
     let metadata = read_metadata(dir, env)?;
     let Some(package) = metadata.packages.iter().find(|p| p.name.as_str() == name) else {
@@ -221,30 +291,58 @@ fn local_state(dir: &Path, env: &GitEnv, item: &RepoItem) -> Result<(String, Str
             dir.display()
         );
     }
-    Ok((package.version.to_string(), sha))
+    ensure_committed(dir, true)?;
+    Ok(Snapshot {
+        version: package.version.to_string(),
+        sha,
+    })
 }
 
-/// Publish `v<version>-forked` of a built app with its two assets. A release that is
-/// missing, a draft, or lacks an asset is repaired in place, and an existing tag is
-/// force-moved to HEAD. HEAD must equal `origin/<branch>`.
+/// Fails if `dir` has untracked files or, with `tracked`, changes to tracked ones.
+pub fn ensure_committed(dir: &Path, tracked: bool) -> Result<()> {
+    let mut changed = uncommitted_paths(dir, true)?;
+    if !tracked {
+        let edited = uncommitted_paths(dir, false)?;
+        changed.retain(|path| !edited.contains(path));
+    }
+    if !changed.is_empty() {
+        bail!(
+            "{} has {} uncommitted change(s), such as {:?}; not releasing a build of them.",
+            dir.display(),
+            changed.len(),
+            &changed[..changed.len().min(5)]
+        );
+    }
+    Ok(())
+}
+
+/// Whether a release run would find nothing to do for `source`.
+pub async fn is_released(gh: &Octocrab, item: &RepoItem, source: &Snapshot) -> Result<bool> {
+    let tag = source.tag();
+    let (release, duplicate_drafts) = pick_release(find_releases(gh, &item.repo, &tag).await?);
+    if release.is_none() || !duplicate_drafts.is_empty() {
+        return Ok(false);
+    }
+    let tag_sha = remote_tag_commit(gh, &item.repo, &tag).await?;
+    let expected = expected_assets(item.name());
+    Ok(plan(release, &expected, tag_sha.as_deref(), &source.sha) == Action::Skip)
+}
+
+/// Publish `v<version>-forked` of an app built from `source`, with its two assets and their
+/// checksums. A release that is missing, a draft, or lacks an asset is repaired in place, and an
+/// existing tag is force-moved to the built commit.
 pub async fn release_repo(
     ctx: &Ctx,
-    env: &GitEnv,
     item: &RepoItem,
+    source: &Snapshot,
     assets: &[Asset],
     log: &mut Log,
 ) -> Result<()> {
     let (repo, name, branch) = (&item.repo, item.name(), &item.branch);
     let gh = &ctx.gh;
 
-    let (version, sha) = tokio::task::spawn_blocking({
-        let (dir, env, item) = (item.dest(&ctx.cfg.dest_dir), env.clone(), item.clone());
-        move || local_state(&dir, &env, &item)
-    })
-    .await
-    .context("reading the local repo panicked")??;
-
-    let tag = format!("v{version}-forked");
+    let Snapshot { version, sha } = source;
+    let tag = source.tag();
     let (release, duplicate_drafts) = pick_release(find_releases(gh, repo, &tag).await?);
     for id in duplicate_drafts {
         log.out(format_args!(
@@ -255,10 +353,10 @@ pub async fn release_repo(
             .with_context(|| format!("failed to delete the duplicate draft release {id}"))?;
     }
     let tag_sha = remote_tag_commit(gh, repo, &tag).await?;
-    let notes = release_notes(name, &version, branch, &sha);
+    let notes = release_notes(name, version, branch, sha);
     let title = format!("{name} {tag}");
 
-    let release = match plan(release, &asset_names(name), tag_sha.as_deref(), &sha) {
+    let release = match plan(release, &expected_assets(name), tag_sha.as_deref(), sha) {
         Action::Skip => {
             log.out(format_args!("Already released: {repo} {tag} ({sha})"));
             return Ok(());
@@ -288,7 +386,7 @@ pub async fn release_repo(
         )
         .await
         .context("failed to edit the release")?;
-    point_tag_at(gh, repo, &tag, tag_sha.as_deref(), &sha).await?;
+    point_tag_at(gh, repo, &tag, tag_sha.as_deref(), sha).await?;
     if release["draft"] == true {
         let _: Value = gh
             .patch(
@@ -317,7 +415,8 @@ mod tests {
             release_notes("app", "1.2.3", "main", "abc"),
             "Automated build of `app` 1.2.3 from main@abc.\n\n\
              - `app-linux-x86_64`: x86_64-unknown-linux-gnu, glibc 2.35\n\
-             - `app-windows-x86_64.exe`: x86_64-pc-windows-msvc"
+             - `app-windows-x86_64.exe`: x86_64-pc-windows-msvc\n\
+             - `SHA256SUMS`: checksums, for `sha256sum --check --ignore-missing SHA256SUMS`"
         );
     }
 
@@ -362,12 +461,13 @@ mod tests {
     }
 
     fn plan_for(release: Option<&Value>, tag_sha: Option<&str>) -> Action {
-        plan(release.cloned(), &asset_names("app"), tag_sha, "new")
+        plan(release.cloned(), &expected_assets("app"), tag_sha, "new")
     }
 
-    const UPLOADED: [(&str, &str); 2] = [
+    const UPLOADED: [(&str, &str); 3] = [
         ("app-linux-x86_64", "uploaded"),
         ("app-windows-x86_64.exe", "uploaded"),
+        ("SHA256SUMS", "uploaded"),
     ];
 
     #[test]
@@ -385,12 +485,15 @@ mod tests {
     #[test]
     fn incomplete_release_is_updated() {
         let draft = release(true, &UPLOADED);
-        let missing_asset = release(false, &UPLOADED[..1]);
+        let missing_asset = release(false, &UPLOADED[..2]);
         let mut half = UPLOADED;
         half[1].1 = "starter";
         let half_uploaded = release(false, &half);
         let done = release(false, &UPLOADED);
-        for incomplete in [draft, missing_asset, half_uploaded] {
+        let [linux, windows, checksums] = UPLOADED;
+        let pending = ("app-windows-x86_64.exe.new", "uploaded");
+        let half_replaced = release(false, &[linux, windows, checksums, pending]);
+        for incomplete in [draft, missing_asset, half_uploaded, half_replaced] {
             assert_eq!(
                 plan_for(Some(&incomplete), Some("new")),
                 Action::Update(incomplete)
@@ -419,8 +522,20 @@ mod tests {
     const TAG: &str = "GET /repos/O/app/git/ref/tags/v1.2.3-forked";
     const CREATE_TAG: &str = "POST /repos/O/app/git/refs";
     const MOVE_TAG: &str = "PATCH /repos/O/app/git/refs/tags/v1.2.3-forked";
-    const UPLOAD_LINUX: &str = "POST /upload?name=app-linux-x86_64";
-    const UPLOAD_WINDOWS: &str = "POST /upload?name=app-windows-x86_64.exe";
+    const UPLOAD_LINUX: &str = "POST /upload?name=app-linux-x86_64.new";
+    const UPLOAD_WINDOWS: &str = "POST /upload?name=app-windows-x86_64.exe.new";
+    const UPLOAD_CHECKSUMS: &str = "POST /upload?name=SHA256SUMS.new";
+    const RENAME_LINUX: &str = "PATCH /repos/O/app/releases/assets/21";
+    const RENAME_WINDOWS: &str = "PATCH /repos/O/app/releases/assets/22";
+    const RENAME_CHECKSUMS: &str = "PATCH /repos/O/app/releases/assets/23";
+    const UPLOADS: [&str; 6] = [
+        RELEASE,
+        UPLOAD_LINUX,
+        RELEASE,
+        UPLOAD_WINDOWS,
+        RELEASE,
+        UPLOAD_CHECKSUMS,
+    ];
 
     fn commit_ref(sha: &str) -> Value {
         json!({ "object": { "type": "commit", "sha": sha } })
@@ -440,21 +555,26 @@ mod tests {
         })
     }
 
-    fn uploaded_asset() -> Value {
+    fn uploaded_asset(id: u64) -> Value {
         json!({
-            "url": "{base}/a", "browser_download_url": "{base}/a", "id": 1, "node_id": "n",
+            "url": "{base}/a", "browser_download_url": "{base}/a", "id": id, "node_id": "n",
             "name": "a", "state": "uploaded", "content_type": "application/octet-stream",
             "size": 1, "download_count": 0,
             "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
         })
     }
 
-    fn uploads() -> [Reply<'static>; 4] {
+    fn uploads() -> [Reply<'static>; 9] {
         [
             (RELEASE, 200, release_model()),
-            (UPLOAD_LINUX, 201, uploaded_asset()),
+            (UPLOAD_LINUX, 201, uploaded_asset(21)),
             (RELEASE, 200, release_model()),
-            (UPLOAD_WINDOWS, 201, uploaded_asset()),
+            (UPLOAD_WINDOWS, 201, uploaded_asset(22)),
+            (RELEASE, 200, release_model()),
+            (UPLOAD_CHECKSUMS, 201, uploaded_asset(23)),
+            (RENAME_LINUX, 200, json!({})),
+            (RENAME_WINDOWS, 200, json!({})),
+            (RENAME_CHECKSUMS, 200, json!({})),
         ]
     }
 
@@ -482,12 +602,18 @@ mod tests {
             Self { root, cfg, sha }
         }
 
+        fn snapshot(&self) -> Result<Snapshot> {
+            let dir = self.cfg.dest_dir.join("app");
+            snapshot(&dir, &testing::git_env(&self.cfg), &testing::fork("app"))
+        }
+
         async fn release(&self, gh: &FakeGitHub) -> (Result<(), String>, String) {
             let staging = Staging::create(&self.root.join("cache")).unwrap();
             let assets = staging.stage(&self.cfg.build_dir, "app").unwrap();
-            let (ctx, env) = (gh.ctx(self.cfg.clone()), testing::git_env(&self.cfg));
+            let (ctx, source) = (gh.ctx(self.cfg.clone()), self.snapshot().unwrap());
+            let item = testing::fork("app");
             let mut log = Log::buffered();
-            let result = release_repo(&ctx, &env, &testing::fork("app"), &assets, &mut log).await;
+            let result = release_repo(&ctx, &item, &source, &assets, &mut log).await;
             (
                 result.map(drop).map_err(|e| format!("{e:#}")),
                 log.into_buffer(),
@@ -521,17 +647,27 @@ mod tests {
 
         assert_eq!(result, Ok(()));
         assert!(log.contains("Released: https://github.com/O/app/releases/tag/v1.2.3-forked"));
-        let upload = [RELEASE, UPLOAD_LINUX, RELEASE, UPLOAD_WINDOWS];
         let before = [RELEASES, TAG, CREATE];
+        let renames = [RENAME_LINUX, RENAME_WINDOWS, RENAME_CHECKSUMS];
         let after = [EDIT, CREATE_TAG, EDIT];
-        assert_eq!(routes(&gh), [&before[..], &upload, &after].concat());
+        let expected = [&before[..], &UPLOADS, &renames, &after].concat();
+        assert_eq!(routes(&gh), expected);
         let requests = gh.requests();
         assert!(requests[2].contains(r#""draft":true"#), "{}", requests[2]);
         assert!(requests[4].ends_with(" data of app-linux-x86_64"));
         assert!(requests[6].ends_with(" data of app-windows-x86_64.exe"));
         let tag = json!({ "ref": "refs/tags/v1.2.3-forked", "sha": app.sha });
-        assert_eq!(requests[8], format!("{CREATE_TAG} {tag}"));
-        assert_eq!(requests[9], format!(r#"{EDIT} {{"draft":false}}"#));
+        assert_eq!(
+            requests[9],
+            format!(r#"{RENAME_LINUX} {{"name":"app-linux-x86_64"}}"#)
+        );
+        // Computed with `sha256sum`.
+        let checksums = "\
+            f8ab89c01b1b8947b45d972574159842e69b29da2c8df6f1886785a247abba43  app-linux-x86_64\n\
+            f0e7796a6cd9f8f855f25b41654e98d7370f37cb2b3c42bf713c626287ed0d1f  app-windows-x86_64.exe";
+        assert_eq!(requests[8], format!("{UPLOAD_CHECKSUMS} {checksums}"));
+        assert_eq!(requests[13], format!("{CREATE_TAG} {tag}"));
+        assert_eq!(requests[14], format!(r#"{EDIT} {{"draft":false}}"#));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -539,16 +675,21 @@ mod tests {
         let app = App::new();
         let published = json!({
             "id": 7, "draft": false, "tag_name": "v1.2.3-forked",
-            "assets": [{ "id": 11, "name": "app-linux-x86_64", "state": "uploaded" }],
+            "assets": [
+                { "id": 11, "name": "app-linux-x86_64", "state": "uploaded" },
+                { "id": 12, "name": "app-linux-x86_64.new", "state": "starter" },
+            ],
         });
         let duplicate = json!({ "id": 8, "draft": true, "tag_name": "v1.2.3-forked" });
         let delete_draft = "DELETE /repos/O/app/releases/8";
         let delete_asset = "DELETE /repos/O/app/releases/assets/11";
+        let delete_pending = "DELETE /repos/O/app/releases/assets/12";
         let mut replies = vec![
             (RELEASES, 200, json!([duplicate, published])),
             (delete_draft, 204, json!({})),
             (TAG, 200, commit_ref("old")),
             (delete_asset, 204, json!({})),
+            (delete_pending, 204, json!({})),
             (EDIT, 200, json!({})),
             (MOVE_TAG, 200, json!({})),
         ];
@@ -558,12 +699,13 @@ mod tests {
         let (result, _) = app.release(&gh).await;
 
         assert_eq!(result, Ok(()));
-        let upload = [RELEASE, UPLOAD_LINUX, RELEASE, UPLOAD_WINDOWS];
-        let before = [RELEASES, delete_draft, TAG, delete_asset];
+        let before = [RELEASES, delete_draft, TAG, delete_pending];
+        let swaps = [delete_asset, RENAME_LINUX, RENAME_WINDOWS, RENAME_CHECKSUMS];
         let after = [EDIT, MOVE_TAG];
-        assert_eq!(routes(&gh), [&before[..], &upload, &after].concat());
+        let expected = [&before[..], &UPLOADS, &swaps, &after].concat();
+        assert_eq!(routes(&gh), expected);
         let moved = json!({ "sha": app.sha, "force": true });
-        assert_eq!(gh.requests()[9], format!("{MOVE_TAG} {moved}"));
+        assert_eq!(gh.requests()[15], format!("{MOVE_TAG} {moved}"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -582,13 +724,47 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn unpushed_commit_is_not_released() {
+    async fn failed_upload_keeps_the_live_assets() {
+        let app = App::new();
+        let published = json!({
+            "id": 7, "draft": false, "tag_name": "v1.2.3-forked",
+            "assets": [
+                { "id": 11, "name": "app-linux-x86_64", "state": "uploaded" },
+                { "id": 12, "name": "app-windows-x86_64.exe", "state": "uploaded" },
+            ],
+        });
+        let gh = FakeGitHub::start(&[
+            (RELEASES, 200, json!([published])),
+            (TAG, 200, commit_ref("old")),
+            (RELEASE, 200, release_model()),
+            (UPLOAD_LINUX, 201, uploaded_asset(21)),
+            (RELEASE, 200, release_model()),
+            (UPLOAD_WINDOWS, 500, failure("boom")),
+        ]);
+        let err = app.release(&gh).await.0.unwrap_err();
+        assert!(err.contains("failed to upload app-windows"), "{err}");
+        let upload = [RELEASE, UPLOAD_LINUX, RELEASE, UPLOAD_WINDOWS];
+        assert_eq!(routes(&gh), [&[RELEASES, TAG][..], &upload].concat());
+    }
+
+    #[test]
+    fn modified_clone_is_not_released() {
+        for file in ["src/main.rs", "untracked"] {
+            let app = App::new();
+            let dir = app.cfg.dest_dir.join("app");
+            std::fs::write(dir.join(file), "fn main() { todo!() }").unwrap();
+            let err = app.snapshot().unwrap_err().to_string();
+            assert!(err.contains("1 uncommitted change(s)"), "{err}");
+            assert!(err.contains(file), "{err}");
+        }
+    }
+
+    #[test]
+    fn unpushed_commit_is_not_released() {
         let app = App::new();
         testing::commit(&app.cfg.dest_dir.join("app"), "local", "local");
-        let gh = FakeGitHub::start(&[]);
-        let err = app.release(&gh).await.0.unwrap_err();
+        let err = app.snapshot().unwrap_err().to_string();
         assert!(err.contains("not releasing an unpushed build"), "{err}");
-        assert!(gh.requests().is_empty());
     }
 
     #[test]
@@ -597,10 +773,34 @@ mod tests {
         let mut item = testing::fork("app");
         item.repo = "O/other".into();
         let dir = app.cfg.dest_dir.join("app");
-        let Err(err) = local_state(&dir, &testing::git_env(&app.cfg), &item) else {
+        let Err(err) = snapshot(&dir, &testing::git_env(&app.cfg), &item) else {
             panic!("package 'other' found");
         };
         assert!(err.to_string().starts_with("no package 'other'"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn only_a_complete_release_of_the_same_commit_counts_as_released() {
+        let mut complete = release(false, &UPLOADED);
+        complete["tag_name"] = "v1.2.3-forked".into();
+        let draft = json!({ "id": 8, "draft": true, "tag_name": "v1.2.3-forked" });
+        let source = Snapshot {
+            version: "1.2.3".into(),
+            sha: "new".into(),
+        };
+        for (releases, tag_sha, expected) in [
+            (json!([complete]), "new", true),
+            (json!([complete]), "old", false),
+            (json!([draft, complete]), "new", false),
+            (json!([]), "new", false),
+        ] {
+            let gh = FakeGitHub::start(&[
+                (RELEASES, 200, releases.clone()),
+                (TAG, 200, commit_ref(tag_sha)),
+            ]);
+            let released = is_released(&gh.client, &testing::fork("app"), &source).await;
+            assert_eq!(released.unwrap(), expected, "{releases} {tag_sha}");
+        }
     }
 
     fn full_page() -> Value {

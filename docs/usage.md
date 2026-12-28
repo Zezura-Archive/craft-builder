@@ -26,7 +26,7 @@ On WSL, a warning is printed when `clone_dir`, `CARGO_TARGET_DIR` or `SCCACHE_DI
 
 ## Phases
 
-Each phase runs across all repos before the next starts. Libraries are cloned and synced first.
+Cloning and syncing run across all repos before building starts, libraries first. Each app is then released as soon as it is built, while the next one builds.
 
 1. **Clone** missing repos into `clone_dir/<name>`.
 
@@ -45,7 +45,7 @@ Each phase runs across all repos before the next starts. Libraries are cloned an
 
    Apps share the build caches, so a hostile app could tamper with what a later one is built from. Only list apps you trust.
 
-4. **Release** each built app owned by `fork_owner` and built for both targets, with tag `v<version>-forked`. A draft release, or one missing an asset, is repaired on the next run, and the tag is moved to the released commit. If several releases share the tag, the published one (else the newest draft) is used and the other drafts are deleted.
+4. **Release** each built app owned by `fork_owner` and built for both targets, with tag `v<version>-forked` and a `SHA256SUMS` file. An app whose current commit is already fully released is neither built nor released again. A draft release, or one missing an asset, is repaired on the next run, and the tag is moved to the released commit. New assets are uploaded as `<asset>.new` and replace the old ones only once all are uploaded. New commits without a version bump replace the files of the published release and move its tag. A clone with uncommitted changes or untracked files is built but not released, and reported as failed. If several releases share the tag, the published one (else the newest draft) is used and the other drafts are deleted.
 
 5. **Cleanup** of the default build caches: see [Cleanup](#cleanup).
 

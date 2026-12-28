@@ -48,7 +48,8 @@ struct Raw {
     /// Clone, sync, build; no release, no cleanup.
     #[arg(long, overrides_with = "build", conflicts_with_all = ["sync", "release", "clean"])]
     build: bool,
-    /// Clone, sync, build, release, then remove the default build caches (default).
+    /// Clone, sync, build, release, then remove the default build caches (default). Apps whose
+    /// current commit is already released aren't built.
     #[arg(long, overrides_with = "release", conflicts_with_all = ["sync", "build", "clean"])]
     release: bool,
     /// Delete CARGO_TARGET_DIR and SCCACHE_DIR, nothing else; takes only --config. A directory you set

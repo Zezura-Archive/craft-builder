@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use craft_builder::build::target::{Asset, Staging};
 use craft_builder::build::{self, deps};
 use craft_builder::clean::Trigger;
@@ -7,6 +7,7 @@ use craft_builder::config::Config;
 use craft_builder::context::Ctx;
 use craft_builder::git;
 use craft_builder::gitenv::GitEnv;
+use craft_builder::github::release::Snapshot;
 use craft_builder::github::{self, access, release, repos};
 use craft_builder::repo::{self, RepoItem, RepoKind};
 use craft_builder::report::{self, Failures, Log};
@@ -15,7 +16,7 @@ use craft_builder::{clean, token, tools};
 use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
-use tokio::task::{JoinError, JoinSet};
+use tokio::task::JoinSet;
 
 fn main() -> ExitCode {
     hide_environment();
@@ -196,13 +197,11 @@ async fn step_phase(
     synced
 }
 
-/// Buffered output and success of one release, keyed by the repo's index in the synced list.
-type ReleaseDone = (usize, String, bool);
-
 /// Find where git dependencies come from, then build each synced app serially.
 /// With release enabled, each built app owned by `fork_owner` is released in the
-/// background (one release at a time) while the next app builds. Release output
-/// is printed between builds, never during one.
+/// background (one release at a time) while the next app builds; an app whose commit is already
+/// released isn't built. A release's output is printed in one piece as soon as it ends, even during
+/// a build, so an interrupted run still shows it.
 async fn build_phase(
     ctx: &Arc<Ctx>,
     env: &GitEnv,
@@ -237,7 +236,6 @@ async fn build_phase(
             None
         }
     };
-    let release_env = env.clone();
     let one_at_a_time = Arc::new(Semaphore::new(1));
     let mut releases = JoinSet::new();
     let mut released: Vec<Option<bool>> = vec![None; synced.len()];
@@ -245,8 +243,30 @@ async fn build_phase(
         if item.kind != RepoKind::App {
             continue;
         }
-        print_finished_releases(&mut releases, &mut released);
         log.header(format_args!("build {}", item.repo));
+        let releasing = staging.is_some() && item.is_owned_by(&ctx.cfg.fork_owner);
+        let before = releasing.then(|| snapshot(ctx, env, item));
+        if let Some(Ok(source)) = &before {
+            match release::is_released(&ctx.gh, item, source).await {
+                Ok(true) => {
+                    log.out(format!(
+                        "Not building {}: {} is already released from {}.",
+                        item.repo,
+                        source.tag(),
+                        source.sha
+                    ));
+                    continue;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    log.err(format!("Error: {err:#}"));
+                    log.err(format!(
+                        "WARNING: can't tell if {} is already released; building it.",
+                        item.repo
+                    ));
+                }
+            }
+        }
         let outcome = tokio::task::block_in_place(|| {
             build::build_repo(&ctx.cfg, env, &sources, item, &mut log)
         });
@@ -254,25 +274,25 @@ async fn build_phase(
         let Some(staging) = staging.as_ref().filter(|_| outcome.releasable) else {
             continue;
         };
-        if item.is_owned_by(&ctx.cfg.fork_owner) {
+        if let Some(before) = before {
             released[i] = Some(false);
             // Stage now: the next build shares the target dir and could replace these files.
-            match staging.stage(&ctx.cfg.build_dir, item.name()) {
-                Ok(assets) => {
+            let staged = before
+                .and_then(|source| unchanged(source, snapshot(ctx, env, item)?))
+                .and_then(|source| Ok((source, staging.stage(&ctx.cfg.build_dir, item.name())?)));
+            match staged {
+                Ok((source, assets)) => {
                     releases.spawn(release_task(
                         (i, item.clone()),
+                        source,
                         assets,
                         Arc::clone(ctx),
-                        release_env.clone(),
                         Arc::clone(&one_at_a_time),
                     ));
                 }
                 Err(err) => {
                     log.err(format!("Error: {err:#}"));
-                    log.err(format!(
-                        "WARNING: can't stage the built assets of {}; not releasing it.",
-                        item.repo
-                    ));
+                    log.err(format!("WARNING: not releasing {}.", item.repo));
                 }
             }
         } else {
@@ -286,44 +306,61 @@ async fn build_phase(
         }
     }
 
+    failures.extend(failed_releases(releases, released, synced).await);
+}
+
+/// Waits for the `releases`; returns a failure for each item of `synced` whose release was due
+/// (`Some` in `released`) but didn't succeed.
+async fn failed_releases(
+    mut releases: JoinSet<(usize, bool)>,
+    mut released: Vec<Option<bool>>,
+    synced: &[RepoItem],
+) -> Failures {
     while let Some(joined) = releases.join_next().await {
-        record_release(joined, &mut released);
-    }
-    for (item, state) in synced.iter().zip(released) {
-        if state == Some(false) {
-            failures.push(format!("{} (release)", item.repo));
+        // A panicked task stays failed.
+        if let Ok((i, ok)) = joined {
+            released[i] = Some(ok);
         }
     }
+    synced
+        .iter()
+        .zip(released)
+        .filter(|(_, state)| *state == Some(false))
+        .map(|(item, _)| format!("{} (release)", item.repo))
+        .collect()
 }
 
-fn print_finished_releases(releases: &mut JoinSet<ReleaseDone>, released: &mut [Option<bool>]) {
-    while let Some(joined) = releases.try_join_next() {
-        record_release(joined, released);
-    }
+fn snapshot(ctx: &Ctx, env: &GitEnv, item: &RepoItem) -> Result<Snapshot> {
+    let dir = item.dest(&ctx.cfg.dest_dir);
+    tokio::task::block_in_place(|| release::snapshot(&dir, env, item))
 }
 
-/// Prints a finished release's output and stores its success; a panicked task stays failed.
-fn record_release(joined: Result<ReleaseDone, JoinError>, released: &mut [Option<bool>]) {
-    if let Ok((i, block, ok)) = joined {
-        report::print_block(&block);
-        released[i] = Some(ok);
-    }
+/// The source to release a build as: the one it started from, if the clone still holds it.
+fn unchanged(before: Snapshot, after: Snapshot) -> Result<Snapshot> {
+    ensure!(
+        before == after,
+        "the clone moved from {} to {} during the build.",
+        before.sha,
+        after.sha
+    );
+    Ok(before)
 }
 
+/// Releases one app; returns its index in the synced list and whether that worked.
 async fn release_task(
     (i, item): (usize, RepoItem),
+    source: Snapshot,
     assets: Vec<Asset>,
     ctx: Arc<Ctx>,
-    env: GitEnv,
     one_at_a_time: Arc<Semaphore>,
-) -> ReleaseDone {
+) -> (usize, bool) {
     let _permit = one_at_a_time
         .acquire_owned()
         .await
         .expect("semaphore is never closed");
     let mut log = Log::buffered();
     log.header(format_args!("release {}", item.repo));
-    let ok = match release::release_repo(&ctx, &env, &item, &assets, &mut log).await {
+    let ok = match release::release_repo(&ctx, &item, &source, &assets, &mut log).await {
         Ok(()) => true,
         Err(err) => {
             log.err(format!("Error: {err:#}"));
@@ -331,7 +368,8 @@ async fn release_task(
             false
         }
     };
-    (i, log.into_buffer(), ok)
+    report::print_block(&log.into_buffer());
+    (i, ok)
 }
 
 #[cfg(test)]
@@ -386,5 +424,19 @@ mod tests {
             let expected = ["O/b (no default branch)", "O/d (no default branch)"];
             assert_eq!(failures, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn every_release_that_did_not_succeed_is_a_failure() {
+        let synced = ["ok", "failed", "panicked", "unstaged", "not-due"].map(|n| item(n, "main"));
+        let mut releases = JoinSet::new();
+        releases.spawn(async { (0, true) });
+        releases.spawn(async { (1, false) });
+        releases.spawn(async { panic!("expected by this test") });
+        let due = vec![Some(false), Some(false), Some(false), Some(false), None];
+        assert_eq!(
+            failed_releases(releases, due, &synced).await,
+            ["failed", "panicked", "unstaged"].map(|n| format!("O/{n} (release)"))
+        );
     }
 }
