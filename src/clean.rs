@@ -1,10 +1,11 @@
 //! `--clean` and the cleanup after a release: delete the build caches.
 
+use crate::build::open_regular_file;
 use crate::config::{CACHEDIR_SIGNATURE, Config};
-use crate::gitenv;
+use crate::{gitenv, report};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// Why the caches are being cleaned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +21,7 @@ struct Cache<'a> {
     label: &'a str,
     dir: &'a Path,
     user_set: bool,
+    is_link: bool,
     keep: &'a [&'a Path],
 }
 
@@ -43,12 +45,14 @@ pub fn run(cfg: &Config, trigger: Trigger) -> bool {
         label: "cargo target dir",
         dir: target_dir,
         user_set: cfg.cargo_target_dir_user_set,
+        is_link: cfg.cargo_target_dir_is_link,
         keep: &[dest, build, fonts],
     };
     let sccache = Cache {
         label: "sccache cache",
         dir: &cfg.sccache_dir,
         user_set: cfg.sccache_dir_user_set,
+        is_link: cfg.sccache_dir_is_link,
         keep: &[dest, build, fonts, target_dir],
     };
     let target_plan = plan(&target, trigger, &cfg.home, &cwd);
@@ -66,25 +70,35 @@ fn plan(cache: &Cache, trigger: Trigger, home: &Path, cwd: &Path) -> Plan {
         label,
         dir,
         user_set,
+        is_link,
         keep,
     } = *cache;
     if !dir.exists() {
         println!("No {label} at {}; nothing to remove.", dir.display());
         return Plan::Nothing;
     }
-    if dir.is_symlink() {
-        eprintln!(
-            "Error: refusing to remove the {label} at {}: it is a symlink. Delete it by hand.",
-            dir.display()
-        );
-        return Plan::Refused;
-    }
+    // `is_link` is from startup, before the path was resolved; a build may have put a link there since.
+    let is_link = is_link || dir.is_symlink();
     if user_set && trigger == Trigger::AfterRelease {
         eprintln!(
             "WARNING: not removing the {label} at {}: you set it, so it may be shared. Run `craft-builder --clean` or delete it by hand.",
             dir.display()
         );
         return Plan::Nothing;
+    }
+    if is_link && trigger == Trigger::AfterRelease {
+        eprintln!(
+            "WARNING: not removing the {label} at {}: it is a symlink. Delete it by hand.",
+            dir.display()
+        );
+        return Plan::Nothing;
+    }
+    if is_link {
+        eprintln!(
+            "Error: refusing to remove the {label} at {}: it is a symlink. Delete it by hand.",
+            dir.display()
+        );
+        return Plan::Refused;
     }
     let Ok(resolved) = dir.canonicalize() else {
         eprintln!("Error: can't resolve the {label} at {}.", dir.display());
@@ -110,13 +124,11 @@ fn plan(cache: &Cache, trigger: Trigger, home: &Path, cwd: &Path) -> Plan {
 /// Whether `dir/CACHEDIR.TAG` is a regular file that starts with the standard signature.
 fn has_cachedir_tag(dir: &Path) -> bool {
     let mut start = Vec::new();
-    std::fs::File::open(dir.join("CACHEDIR.TAG"))
-        .and_then(|tag| {
-            tag.take(CACHEDIR_SIGNATURE.len() as u64)
-                .read_to_end(&mut start)
-        })
-        .is_ok()
-        && start == CACHEDIR_SIGNATURE.as_bytes()
+    open_regular_file(&dir.join("CACHEDIR.TAG")).is_ok_and(|tag| {
+        tag.take(CACHEDIR_SIGNATURE.len() as u64)
+            .read_to_end(&mut start)
+            .is_ok()
+    }) && start == CACHEDIR_SIGNATURE.as_bytes()
 }
 
 fn stop_sccache_server(cfg: &Config) {
@@ -129,7 +141,7 @@ fn stop_sccache_server(cfg: &Config) {
     }
     let mut cmd = Command::new(wrapper);
     gitenv::apply_sccache(&mut cmd, cfg);
-    match cmd.arg("--stop-server").stdin(Stdio::null()).output() {
+    match report::output_with_timeout(cmd.arg("--stop-server"), report::CONTROL_TIMEOUT) {
         Ok(out) if out.status.success() => {}
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -220,6 +232,7 @@ mod tests {
             label: "cache",
             dir,
             user_set,
+            is_link: false,
             keep,
         }
     }
@@ -286,11 +299,14 @@ mod tests {
             Plan::Remove(dir.canonicalize().unwrap())
         );
         assert_eq!(plan_in(&user, Trigger::AfterRelease, &home), Plan::Nothing);
+        std::fs::rename(dir.join("CACHEDIR.TAG"), home.join("tag")).unwrap();
+        std::os::unix::fs::symlink(home.join("tag"), dir.join("CACHEDIR.TAG")).unwrap();
+        assert_eq!(plan_in(&user, Trigger::Flag, &home), Plan::Refused);
         std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
-    fn symlinked_cache_root_is_refused() {
+    fn cache_root_swapped_for_a_symlink_is_not_followed() {
         let home = scratch("home4");
         let (real, link) = (home.join("real"), home.join("link"));
         std::fs::create_dir_all(&real).unwrap();
@@ -298,6 +314,8 @@ mod tests {
         for user_set in [false, true] {
             let plan = plan_in(&cache(&link, user_set, &[]), Trigger::Flag, &home);
             assert_eq!(plan, Plan::Refused, "user_set={user_set}");
+            let plan = plan_in(&cache(&link, user_set, &[]), Trigger::AfterRelease, &home);
+            assert_eq!(plan, Plan::Nothing, "user_set={user_set}");
         }
         assert!(real.exists());
         std::fs::remove_dir_all(home).unwrap();

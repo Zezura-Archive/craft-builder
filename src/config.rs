@@ -16,6 +16,7 @@ pub struct Config {
     pub release: bool,
     pub force: bool,
     pub jobs: usize,
+    pub keep_cache: bool,
     /// `--only` names as given (case preserved).
     pub only: Vec<String>,
     pub dest_dir: PathBuf,
@@ -25,12 +26,16 @@ pub struct Config {
     pub cargo_target_dir: PathBuf,
     /// `CARGO_TARGET_DIR` was set, so the dir may be shared with other projects.
     pub cargo_target_dir_user_set: bool,
+    /// The path given is a symlink, which `prepare_dirs` resolves; cleanup refuses it.
+    pub cargo_target_dir_is_link: bool,
     /// Empty means no wrapper.
     pub rustc_wrapper: String,
     pub craft_fonts_cache: PathBuf,
     pub sccache_dir: PathBuf,
     /// `SCCACHE_DIR` was set, so the dir may be shared with other projects.
     pub sccache_dir_user_set: bool,
+    /// As `cargo_target_dir_is_link`.
+    pub sccache_dir_is_link: bool,
     pub sccache_cache_size: String,
     pub fork_owner: String,
     pub apps: Vec<String>,
@@ -119,6 +124,11 @@ fn expand_tilde(path: &Path, home: &Path) -> PathBuf {
     }
 }
 
+/// Ignores a trailing slash, which would make the check follow the link.
+fn is_link(path: &Path) -> bool {
+    path.components().collect::<PathBuf>().is_symlink()
+}
+
 impl Config {
     pub fn from_env(opts: &Options) -> Result<Self> {
         let home = std::env::var_os("HOME")
@@ -146,6 +156,8 @@ impl Config {
         let nonempty = |key: &str| get(key).filter(|v| !v.is_empty());
         let path_or = |key: &str, default: PathBuf| nonempty(key).map_or(default, PathBuf::from);
         let cache = home.join(".cache/craft-forks");
+        let cargo_target_dir = path_or("CARGO_TARGET_DIR", cache.join("target"));
+        let sccache_dir = path_or("SCCACHE_DIR", cache.join("sccache"));
 
         Self {
             home: home.to_owned(),
@@ -153,6 +165,7 @@ impl Config {
             release: opts.mode == Mode::Release,
             force: opts.force,
             jobs: opts.jobs.unwrap_or(1),
+            keep_cache: opts.keep_cache,
             only: opts.only.clone(),
             dest_dir: file
                 .clone_dir
@@ -163,11 +176,13 @@ impl Config {
                 .build_dir
                 .clone()
                 .unwrap_or_else(|| home.join("builds/craft-apps")),
-            cargo_target_dir: path_or("CARGO_TARGET_DIR", cache.join("target")),
+            cargo_target_dir_is_link: is_link(&cargo_target_dir),
+            cargo_target_dir,
             cargo_target_dir_user_set: nonempty("CARGO_TARGET_DIR").is_some(),
             rustc_wrapper: get("RUSTC_WRAPPER").unwrap_or_else(|| "sccache".into()),
             craft_fonts_cache: path_or("CRAFT_FONTS_CACHE", cache.join("craft-fonts")),
-            sccache_dir: path_or("SCCACHE_DIR", cache.join("sccache")),
+            sccache_dir_is_link: is_link(&sccache_dir),
+            sccache_dir,
             sccache_dir_user_set: nonempty("SCCACHE_DIR").is_some(),
             sccache_cache_size: nonempty("SCCACHE_CACHE_SIZE").unwrap_or_else(|| "30G".into()),
             fork_owner: file
@@ -317,6 +332,18 @@ mod tests {
         assert!(FileConfig::load(None, &tmp, |_| None).is_ok());
         std::os::unix::fs::symlink("missing", dir.join("config.toml")).unwrap();
         assert!(FileConfig::load(None, &tmp, |_| None).is_err());
+    }
+
+    #[test]
+    fn linked_cache_is_remembered_after_dirs_are_resolved() {
+        let tmp = TempDir::new();
+        let real = tmp.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = tmp.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(is_link(&link));
+        assert!(is_link(&link.join("")));
+        assert!(!is_link(&real));
     }
 
     #[test]

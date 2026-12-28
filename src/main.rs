@@ -129,8 +129,14 @@ async fn run() -> Result<ExitCode> {
         report::sccache_stats(&ctx.cfg);
     }
 
-    if ctx.cfg.release && !clean::run(&ctx.cfg, Trigger::AfterRelease) {
-        failures.push("cleanup".into());
+    if ctx.cfg.release {
+        if !failures.is_empty() {
+            println!("Keeping the build caches for the next run, because something failed.");
+        } else if ctx.cfg.keep_cache {
+            println!("Keeping the build caches, as --keep-cache asks.");
+        } else if !clean::run(&ctx.cfg, Trigger::AfterRelease) {
+            failures.push("cleanup".into());
+        }
     }
 
     Ok(report::summary(&ctx.cfg, items.len(), &failures))

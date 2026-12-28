@@ -22,6 +22,7 @@ pub struct Options {
     pub jobs: Option<usize>,
     /// `--config` file; `None` means the default location.
     pub config: Option<PathBuf>,
+    pub keep_cache: bool,
 }
 
 impl Default for Options {
@@ -32,6 +33,7 @@ impl Default for Options {
             only: Vec::new(),
             jobs: None,
             config: None,
+            keep_cache: false,
         }
     }
 }
@@ -71,6 +73,9 @@ struct Raw {
     /// ~/.config/craft-builder/config.toml.
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
+    /// Keep the build caches after a release run, so the next one builds faster.
+    #[arg(long, conflicts_with_all = ["sync", "build", "clean"])]
+    keep_cache: bool,
 }
 
 impl Options {
@@ -132,6 +137,7 @@ impl Options {
             only,
             jobs,
             config: raw.config,
+            keep_cache: raw.keep_cache,
         })
     }
 }
@@ -174,6 +180,12 @@ mod tests {
 
     fn msg(args: &[&str]) -> String {
         parse(args).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn keep_cache_needs_a_release_run() {
+        assert!(parse(&["--keep-cache"]).unwrap().keep_cache);
+        assert!(parse(&["--build", "--keep-cache"]).is_err());
     }
 
     #[test]
