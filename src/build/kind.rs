@@ -1,11 +1,19 @@
 //! What a repo builds: binary, library, Windows-only library or nothing.
 
 use crate::gitenv::GitEnv;
-use anyhow::{Context, Result, bail};
+use crate::report::Log;
+use anyhow::{Context, Result, bail, ensure};
 use cargo_metadata::{Metadata, Package, PackageId, TargetKind};
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{self, Read, Seek};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
+
+/// How long `cargo metadata` may take; rustup may first download the repo's toolchain.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildKind {
@@ -35,6 +43,14 @@ pub fn repo_build(dir: &Path, name: &str, env: &GitEnv) -> Result<RepoBuild> {
         });
     }
     let meta = read_metadata(dir, env)?;
+    // The dependency checks read the repo root's `Cargo.lock`; cargo uses the workspace root's.
+    let root = meta.workspace_root.as_std_path();
+    ensure!(
+        root.canonicalize()? == dir.canonicalize()?,
+        "the cargo workspace root is {}, not {}, so cargo would ignore the repo's Cargo.lock.",
+        root.display(),
+        dir.display()
+    );
     Ok(RepoBuild {
         kind: classify(&meta, name),
         workspace: !narrows_default_members(&meta),
@@ -43,8 +59,7 @@ pub fn repo_build(dir: &Path, name: &str, env: &GitEnv) -> Result<RepoBuild> {
 
 /// Reads `cargo metadata` for all workspace members; also used by release.
 pub fn read_metadata(dir: &Path, env: &GitEnv) -> Result<Metadata> {
-    let out = metadata_command(dir, env)
-        .output()
+    let out = bounded_output(&mut metadata_command(dir, env), METADATA_TIMEOUT)
         .context("failed to run cargo metadata")?;
     if !out.status.success() {
         bail!(
@@ -56,17 +71,45 @@ pub fn read_metadata(dir: &Path, env: &GitEnv) -> Result<Metadata> {
     serde_json::from_slice(&out.stdout).context("failed to parse cargo metadata output")
 }
 
+/// Like [`Command::output`], killing the process group after `limit`. The output goes to unnamed files,
+/// not pipes: no size fills them, and a process left behind can't hold them open.
+fn bounded_output(cmd: &mut Command, limit: Duration) -> io::Result<Output> {
+    let unnamed = || {
+        File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_TMPFILE)
+            .open(std::env::temp_dir())
+    };
+    let (mut stdout, mut stderr) = (unnamed()?, unnamed()?);
+    cmd.stdout(stdout.try_clone()?).stderr(stderr.try_clone()?);
+    // A live log leaves the output where `cmd` sends it.
+    let status = Log::live().run_with_timeout(cmd, limit)?;
+    let read = |file: &mut File| {
+        let mut data = Vec::new();
+        file.rewind()?;
+        file.read_to_end(&mut data)?;
+        io::Result::Ok(data)
+    };
+    Ok(Output {
+        status,
+        stdout: read(&mut stdout)?,
+        stderr: read(&mut stderr)?,
+    })
+}
+
 fn metadata_command(dir: &Path, env: &GitEnv) -> Command {
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--no-deps", "--format-version", "1", "--locked"])
         .current_dir(dir)
         .stdin(Stdio::null());
-    env.apply_cargo(&mut cmd);
+    env.apply_without_token(&mut cmd);
     cmd
 }
 
 /// `Bin` if the package named `name` has a `bin` target of that name; else `None` without library packages,
-/// `WindowsLib` if every library package declares only `windows` docs.rs targets, else `Lib`.
+/// `WindowsLib` if every Rust library package (or C library package, without any) declares only `windows`
+/// docs.rs targets, else `Lib`.
 fn classify(meta: &Metadata, name: &str) -> BuildKind {
     let is_bin = meta
         .packages
@@ -77,14 +120,20 @@ fn classify(meta: &Metadata, name: &str) -> BuildKind {
     if is_bin {
         return BuildKind::Bin;
     }
-    let mut libs = meta
-        .packages
-        .iter()
-        .filter(|p| has_lib_target(p))
-        .peekable();
-    if libs.peek().is_none() {
+    let with_target = |kinds: &[TargetKind]| -> Vec<&Package> {
+        let has_target = |p: &&Package| {
+            let mut found = p.targets.iter().flat_map(|t| &t.kind);
+            found.any(|kind| kinds.contains(kind))
+        };
+        meta.packages.iter().filter(has_target).collect()
+    };
+    let mut libs = with_target(&[TargetKind::Lib, TargetKind::RLib, TargetKind::ProcMacro]);
+    if libs.is_empty() {
+        libs = with_target(&[TargetKind::DyLib, TargetKind::CDyLib, TargetKind::StaticLib]);
+    }
+    if libs.is_empty() {
         BuildKind::None
-    } else if libs.all(windows_only_docs_targets) {
+    } else if libs.into_iter().all(windows_only_docs_targets) {
         BuildKind::WindowsLib
     } else {
         BuildKind::Lib
@@ -105,15 +154,6 @@ fn narrows_default_members(meta: &Metadata) -> bool {
         .iter()
         .collect::<HashSet<_>>()
         != implied
-}
-
-fn has_lib_target(pkg: &Package) -> bool {
-    pkg.targets.iter().flat_map(|t| &t.kind).any(|k| {
-        matches!(
-            k,
-            TargetKind::Lib | TargetKind::RLib | TargetKind::ProcMacro
-        )
-    })
 }
 
 fn windows_only_docs_targets(pkg: &Package) -> bool {
@@ -218,7 +258,16 @@ mod tests {
     #[test]
     fn windows_only_docs_targets() {
         let docs = json!(["x86_64-pc-windows-msvc", "i686-pc-windows-msvc"]);
-        let m = meta(vec![package("w", vec![target("w", "rlib")], Some(docs))]);
+        let m = meta(vec![package(
+            "w",
+            vec![target("w", "rlib")],
+            Some(docs.clone()),
+        )]);
+        assert_eq!(classify(&m, "w"), BuildKind::WindowsLib);
+        let m = meta(vec![
+            package("w", vec![target("w", "lib")], Some(docs)),
+            package("dll", vec![target("dll", "cdylib")], None),
+        ]);
         assert_eq!(classify(&m, "w"), BuildKind::WindowsLib);
     }
 
@@ -254,6 +303,27 @@ mod tests {
         );
         let cmd = metadata_command(Path::new("."), &GitEnv::new(&cfg, "tok"));
         crate::gitenv::assert_no_token(&cmd);
+    }
+
+    #[test]
+    fn every_library_crate_type_is_a_library() {
+        for kind in ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"] {
+            let m = meta(vec![package("a", vec![target("a", kind)], None)]);
+            assert_eq!(classify(&m, "a"), BuildKind::Lib, "{kind}");
+        }
+    }
+
+    #[test]
+    fn bounded_output_takes_more_than_a_pipe_holds_and_kills_what_hangs() {
+        let sh = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            bounded_output(&mut cmd, Duration::from_secs(2))
+        };
+        let out = sh("head -c 1000000 /dev/zero; echo oops >&2; exit 3").unwrap();
+        assert_eq!(out.stdout.len(), 1_000_000);
+        assert_eq!((out.status.code(), &*out.stderr), (Some(3), &b"oops\n"[..]));
+        assert_eq!(sh("sleep 60").unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

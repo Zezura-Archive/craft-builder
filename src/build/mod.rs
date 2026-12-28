@@ -10,10 +10,12 @@ use crate::git;
 use crate::gitenv::GitEnv;
 use crate::repo::RepoItem;
 use crate::report::Log;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use deps::Sources;
 use kind::BuildKind;
-use std::os::unix::fs::DirBuilderExt;
+use std::fs::{File, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use target::{LINUX, WINDOWS};
 
@@ -34,6 +36,37 @@ pub(crate) fn create_private_dir(parent: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Opens a file that a repo or a build controls, refusing a symlink or a special file. The open handle is
+/// checked and then the only thing read, so nothing can be swapped in. `O_NONBLOCK` keeps a FIFO from blocking.
+pub(crate) fn open_regular_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("{} is unreadable or a symlink", path.display()))?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "{} is not a regular file.",
+        path.display()
+    );
+    Ok(file)
+}
+
+/// The text of [`open_regular_file`], refusing more than `limit` bytes.
+pub(crate) fn read_regular_file(path: &Path, limit: u64) -> Result<String> {
+    let mut data = Vec::new();
+    open_regular_file(path)?
+        .take(limit + 1)
+        .read_to_end(&mut data)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    ensure!(
+        data.len() as u64 <= limit,
+        "{} is larger than {limit} bytes.",
+        path.display()
+    );
+    String::from_utf8(data).with_context(|| format!("{} is not UTF-8", path.display()))
+}
+
 #[derive(Debug, Default)]
 pub struct BuildOutcome {
     /// Failure entries to record, e.g. `owner/name (build: linux-x86_64)`.
@@ -42,7 +75,15 @@ pub struct BuildOutcome {
     pub releasable: bool,
 }
 
-/// Builds one synced repo; `env` carries the git rewrites from [`deps::setup_rewrites`].
+/// Cargo options that keep the lock at the root of `dir`: a repo's cargo config can move it, and then the
+/// checks here would read the wrong one. Not an environment variable, which a cargo started by a build
+/// script would inherit and use for its own lock.
+fn root_lock_args(dir: &Path) -> [String; 2] {
+    let lock = toml::Value::from(&*dir.join("Cargo.lock").to_string_lossy());
+    ["--config".into(), format!("resolver.lockfile-path={lock}")]
+}
+
+/// Builds one synced repo, its git dependencies coming from `sources`.
 pub fn build_repo(
     cfg: &Config,
     env: &GitEnv,
@@ -108,7 +149,7 @@ pub fn build_repo(
         }
     }
 
-    let from_forks = match deps::prepare_git_deps(sources, &dir, &env, log) {
+    let from_forks = match deps::prepare_git_deps(sources, &dir, &mut env, log) {
         Ok(from_forks) => from_forks,
         Err(err) => {
             log.err(format!("Error: {err:#}"));
@@ -184,6 +225,8 @@ xwin) out=x86_64-pc-windows-msvc/release/app.exe ;;
 *) exec "$REAL_CARGO" "$@" ;;
 esac
 [ "$1" != "$STUB_FAIL" ] || exit 1
+[ -z "$CARGO_RESOLVER_LOCKFILE_PATH" ] || exit 1
+case "$*" in *"resolver.lockfile-path=\"$PWD/Cargo.lock\""*) ;; *) exit 1 ;; esac
 mkdir -p "$CARGO_TARGET_DIR/${out%/*}"
 printf '%s fonts=%s' "$1" "$CRAFT_FONTS_REQUIRED" >"$CARGO_TARGET_DIR/$out"
 "#;
@@ -290,6 +333,44 @@ printf '%s fonts=%s' "$1" "$CRAFT_FONTS_REQUIRED" >"$CARGO_TARGET_DIR/$out"
 
         testing::commit(&app.dir, workflow, "craft-fonts-ref: a#b");
         app.assert_fails("craft-fonts ref");
+    }
+
+    #[test]
+    fn cargo_config_cannot_move_the_lock() {
+        let mut app = Fixture::new();
+        app.stub_cargo("");
+        let config = "[resolver]\nlockfile-path = \"other/Cargo.lock\"\n";
+        testing::commit(&app.dir, ".cargo/config.toml", config);
+        let (outcome, log) = app.build();
+        assert!(outcome.releasable, "{log}");
+        assert!(!app.dir.join("other").exists());
+    }
+
+    #[test]
+    fn a_workspace_root_elsewhere_is_not_built() {
+        let mut app = Fixture::new();
+        app.stub_cargo("");
+        let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nworkspace = \"sub\"\n";
+        testing::commit(&app.dir, "Cargo.toml", manifest);
+        let root = "[workspace]\nmembers = [\"..\"]\n";
+        testing::commit(&app.dir, "sub/Cargo.toml", root);
+        app.assert_fails("cargo metadata");
+    }
+
+    #[test]
+    fn repo_files_are_read_without_links_and_up_to_a_limit() {
+        let root = TempDir::new();
+        std::fs::create_dir_all(&*root).unwrap();
+        let (file, link) = (root.join("file"), root.join("link"));
+        std::fs::write(&file, "1234").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(read_regular_file(&file, 4).unwrap(), "1234");
+        let err = read_regular_file(&file, 3).unwrap_err().to_string();
+        assert!(err.contains("larger than 3 bytes"), "{err}");
+        let err = read_regular_file(&link, 4).unwrap_err().to_string();
+        assert!(err.contains("or a symlink"), "{err}");
+        let err = read_regular_file(&root, 4).unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{err}");
     }
 
     #[test]

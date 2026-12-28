@@ -1,12 +1,15 @@
 //! The craft-fonts checkout some repos embed.
 
+use super::read_regular_file;
 use crate::clean;
 use crate::config::Config;
 use crate::git;
 use crate::gitenv::GitEnv;
 use crate::report::Log;
 use anyhow::{Context, Result, bail, ensure};
+use git2::{Direction, FetchOptions, Oid, Repository, StatusOptions};
 use regex::Regex;
+use std::fs::File;
 use std::path::Path;
 use std::process::Command;
 use std::sync::LazyLock;
@@ -16,51 +19,61 @@ const CRAFT_FONTS_REPO: &str = "storytold/craft-fonts";
 /// Written into a cache dir this tool creates, so only such a dir is ever deleted.
 const CACHE_MARKER: &str = ".craft-builder-cache";
 
+const MAX_WORKFLOW_SIZE: u64 = 1 << 20;
+
 /// The craft-fonts ref `dir` releases with, from `.github/workflows/release.yml`; `None` if there is none.
 pub fn craft_fonts_ref(dir: &Path) -> Result<Option<String>> {
     let workflow = dir.join(".github/workflows/release.yml");
-    if !workflow.exists() {
+    if !workflow.exists() && !workflow.is_symlink() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(&workflow)
-        .with_context(|| format!("failed to read {}", workflow.display()))?;
-    resolve_ref(&text, &workflow)
+    // The read only refuses a link at the end of the path.
+    for parent in workflow.ancestors().skip(1).take(2) {
+        ensure!(!parent.is_symlink(), "{} is a symlink.", parent.display());
+    }
+    resolve_ref(&read_regular_file(&workflow, MAX_WORKFLOW_SIZE)?, &workflow)
 }
 
 /// Finds and cleans the craft-fonts ref in workflow `text`; `workflow` is only for error messages.
+/// Errors if the workflow uses craft-fonts and no ref can be told.
 fn resolve_ref(text: &str, workflow: &Path) -> Result<Option<String>> {
-    const VALUE: &str = r"\s*(.*\S)";
     static INPUT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(&format!(r"^\s*craft-fonts-ref:{VALUE}")).unwrap());
-    static REPO: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"repository:\s*storytold/craft-fonts(?:[\s#]|$)").unwrap());
-    static REF: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(&format!(r"^\s*ref:{VALUE}")).unwrap());
-    static STEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*-\s").unwrap());
+        LazyLock::new(|| Regex::new(r"^\s*craft-fonts-ref:\s*(.*\S)?").unwrap());
+    static REPO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?:^[\s-]*|[{,]\s*)repository:\s*["']?(?i:storytold/craft-fonts)["']?\s*(?:[#,}]|$)"#,
+        )
+        .unwrap()
+    });
     static ENV_REF: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$").unwrap());
 
-    let lines: Vec<&str> = text.lines().collect();
-    let mut found = None;
-    let mut in_fonts_step = false;
-    for line in &lines {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !matches!(line.trim_start().chars().next(), None | Some('#')))
+        .collect();
+    let mut uses_fonts = false;
+    let found = lines.iter().enumerate().find_map(|(i, line)| {
         if let Some(c) = INPUT.captures(line) {
-            found = Some(c[1].to_owned());
-            break;
+            uses_fonts = true;
+            c.get(1).map(|value| value.as_str())
+        } else if REPO.is_match(line) {
+            uses_fonts = true;
+            sibling_ref(&lines, i)
+        } else {
+            None
         }
-        if STEP.is_match(line) {
-            in_fonts_step = false;
-        }
-        if REPO.is_match(line) {
-            in_fonts_step = true;
-        } else if in_fonts_step && let Some(c) = REF.captures(line) {
-            found = Some(c[1].to_owned());
-            break;
-        }
-    }
-    let Some(raw) = found else { return Ok(None) };
+    });
+    let Some(raw) = found else {
+        ensure!(
+            !uses_fonts,
+            "{} uses {CRAFT_FONTS_REPO}, but the ref to check out can't be told from it.",
+            workflow.display()
+        );
+        return Ok(None);
+    };
 
-    let mut git_ref = clean_ref(&raw).to_owned();
+    let mut git_ref = clean_ref(raw).to_owned();
     if let Some(c) = ENV_REF.captures(&git_ref) {
         let var = &c[1];
         let var_re = Regex::new(&format!(r#"^\s*{var}:\s*["']?([^\s"'#]+)"#)).unwrap();
@@ -87,6 +100,27 @@ fn resolve_ref(text: &str, workflow: &Path) -> Result<Option<String>> {
     Ok(Some(git_ref))
 }
 
+/// The `ref:` in the same YAML block mapping as the key on `lines[at]`, before or after it.
+fn sibling_ref<'a>(lines: &[&'a str], at: usize) -> Option<&'a str> {
+    static REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\s-]*ref:\s*(.*\S)").unwrap());
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    // Where the key starts, past the `- ` of a list item.
+    let column = |line: &str| line.len() - line.trim_start_matches([' ', '-']).len();
+    let key = column(lines[at]);
+    // A line indented less than the keys ends the mapping, unless it's the list item holding the first one.
+    let start = lines[..=at]
+        .iter()
+        .rposition(|line| indent(line) < key)
+        .map_or(0, |i| i + usize::from(column(lines[i]) != key));
+    let rest = lines[start + 1..]
+        .iter()
+        .take_while(|line| indent(line) >= key);
+    std::iter::once(&lines[start])
+        .chain(rest)
+        .filter(|line| column(line) == key)
+        .find_map(|line| Some(REF.captures(line)?.get(1)?.as_str()))
+}
+
 fn clean_ref(raw: &str) -> &str {
     let mut r = raw;
     if let Some(i) = first_comment(r) {
@@ -108,6 +142,10 @@ fn first_comment(s: &str) -> Option<usize> {
 /// Points `cfg.craft_fonts_cache` at `git_ref` of storytold/craft-fonts. Errors unless `dest_dir/craft-fonts` is a synced fork clone, so nothing comes from upstream.
 /// The caller sets `CRAFT_FONTS_DIR` and `CRAFT_FONTS_REQUIRED`.
 pub fn prepare_craft_fonts(cfg: &Config, env: &GitEnv, git_ref: &str, log: &mut Log) -> Result<()> {
+    ensure!(
+        !git_ref.starts_with("refs/pull/") && !git_ref.starts_with("pull/"),
+        "craft-fonts ref '{git_ref}' is a pull request's; only branches, tags and their commits are used."
+    );
     let dir = &cfg.craft_fonts_cache;
     let synced = cfg.dest_dir.join("craft-fonts");
 
@@ -131,6 +169,13 @@ pub fn prepare_craft_fonts(cfg: &Config, env: &GitEnv, git_ref: &str, log: &mut 
     if have_git != Some(want_git) {
         recreate(cfg, dir, &synced, env, log)?;
     }
+    // The checkout overwrites files, so only in a worktree that is ours or has nothing to lose.
+    let marked = is_marked(dir);
+    ensure!(
+        is_worktree_of(dir, &synced) && (marked || is_pristine(dir)?),
+        "{} has changes or files and craft-builder did not create it; remove it and run again.",
+        dir.display()
+    );
 
     let mut git_ref = git_ref.to_owned();
     let is_local_sha = git_ref.len() == 40
@@ -139,18 +184,20 @@ pub fn prepare_craft_fonts(cfg: &Config, env: &GitEnv, git_ref: &str, log: &mut 
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         && git::has_commit(dir, &git_ref);
     if !is_local_sha {
-        run_git(
-            dir,
-            &["fetch", "--quiet", "--", "origin", &git_ref],
-            env,
-            log,
-        )?;
-        git_ref = git_output(dir, &["rev-parse", "FETCH_HEAD"], env)?;
+        git_ref = git::fetch_ref(dir, &git_ref, env.token())?;
     }
 
+    // GitHub serves the commits of anyone's pull request by id.
+    ensure!(
+        on_branch_or_tag(dir, &git_ref, env.token())?,
+        "craft-fonts commit {git_ref} is on no branch or tag; not using it."
+    );
+
+    // `--work-tree` overrides a `core.worktree` planted in the config, which would point elsewhere.
     run_git(
         dir,
         &[
+            "--work-tree=.",
             "-c",
             "advice.detachedHead=false",
             "checkout",
@@ -162,8 +209,68 @@ pub fn prepare_craft_fonts(cfg: &Config, env: &GitEnv, git_ref: &str, log: &mut 
         env,
         log,
     )?;
+    // A build may have left files. An unmarked directory had none.
+    if marked {
+        let keep = format!("--exclude=/{CACHE_MARKER}");
+        run_git(
+            dir,
+            &["--work-tree=.", "clean", "--quiet", "-ffdx", &keep],
+            env,
+            log,
+        )?;
+    }
     log.out(format!("Using {CRAFT_FONTS_REPO}@{git_ref}"));
     Ok(())
+}
+
+/// Whether a branch or tag of the `origin` of the clone at `dir` contains commit `sha`. The clone's own refs
+/// don't count: they include upstream's branches and whatever a build added.
+fn on_branch_or_tag(dir: &Path, sha: &str, token: &str) -> Result<bool> {
+    let repo = Repository::open(dir)?;
+    let commit = Oid::from_str(sha)?;
+    let contains =
+        |tip: Oid| tip == commit || repo.graph_descendant_of(tip, commit).unwrap_or(false);
+    // Downloads what origin lists now, moving no ref.
+    let origin = repo.find_remote("origin")?;
+    let url = origin.url().context("origin has no URL")?;
+    let mut remote = repo.remote_anonymous(&git::rewrite_url(url))?;
+    let mut connection =
+        remote.connect_auth(Direction::Fetch, Some(git::callbacks(token)), None)?;
+    let (names, tips): (Vec<String>, Vec<Oid>) = connection
+        .list()?
+        .iter()
+        .filter(|head| {
+            head.name().starts_with("refs/heads/") || head.name().starts_with("refs/tags/")
+        })
+        .map(|head| (head.name().to_owned(), head.oid()))
+        .unzip();
+    let wanted: Vec<&String> = names.iter().filter(|name| !name.ends_with("^{}")).collect();
+    let mut options = FetchOptions::new();
+    options.remote_callbacks(git::callbacks(token));
+    connection
+        .remote()
+        .download(&wanted, Some(&mut options))
+        .context("failed to fetch the branches and tags of origin")?;
+    Ok(tips.into_iter().any(|tip| {
+        repo.find_object(tip, None)
+            .and_then(|object| object.peel_to_commit())
+            .is_ok_and(|tip| contains(tip.id()))
+    }))
+}
+
+fn is_marked(dir: &Path) -> bool {
+    dir.join(CACHE_MARKER)
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file())
+}
+
+/// No modified, untracked or ignored files in `dir`, so a checkout there loses nothing.
+fn is_pristine(dir: &Path) -> Result<bool> {
+    let repo = Repository::open(dir)?;
+    repo.set_workdir(dir, false)?;
+    let mut options = StatusOptions::new();
+    options.include_untracked(true).include_ignored(true);
+    Ok(repo.statuses(Some(&mut options))?.is_empty())
 }
 
 fn recreate(cfg: &Config, dir: &Path, synced: &Path, env: &GitEnv, log: &mut Log) -> Result<()> {
@@ -199,8 +306,9 @@ fn recreate(cfg: &Config, dir: &Path, synced: &Path, env: &GitEnv, log: &mut Log
         env,
         log,
     )?;
-    std::fs::write(dir.join(CACHE_MARKER), "")
-        .with_context(|| format!("failed to mark {} as a craft-builder cache", dir.display()))
+    File::create_new(dir.join(CACHE_MARKER))
+        .with_context(|| format!("failed to mark {} as a craft-builder cache", dir.display()))?;
+    Ok(())
 }
 
 /// Only an empty dir, one carrying [`CACHE_MARKER`], or a worktree of `synced` (as older versions made, without a marker) may be deleted.
@@ -209,7 +317,7 @@ fn ensure_removable(dir: &Path, synced: &Path) -> Result<()> {
         .read_dir()
         .is_ok_and(|mut entries| entries.next().is_none());
     ensure!(
-        is_empty || dir.join(CACHE_MARKER).is_file() || is_worktree_of(dir, synced),
+        is_empty || is_marked(dir) || is_worktree_of(dir, synced),
         "{} already exists and craft-builder did not create it; remove it and run again.",
         dir.display()
     );
@@ -222,14 +330,15 @@ fn is_worktree_of(dir: &Path, synced: &Path) -> bool {
     else {
         return false;
     };
-    let Ok(link) = std::fs::read_to_string(dir.join(".git")) else {
+    let Ok(link) = read_regular_file(&dir.join(".git"), 4 << 10) else {
         return false;
     };
     link.strip_prefix("gitdir:").is_some_and(|target| {
-        let target = Path::new(target.trim());
+        // git may write it relative to `dir`.
+        let target = dir.join(target.trim());
         target
             .canonicalize()
-            .unwrap_or_else(|_| target.to_owned())
+            .unwrap_or(target)
             .starts_with(worktrees)
     })
 }
@@ -237,34 +346,17 @@ fn is_worktree_of(dir: &Path, synced: &Path) -> bool {
 fn run_git(dir: &Path, args: &[&str], env: &GitEnv, log: &mut Log) -> Result<()> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
-    run(cmd, env, log)
-}
-
-fn run(mut cmd: Command, env: &GitEnv, log: &mut Log) -> Result<()> {
-    env.apply(&mut cmd);
+    env.apply_without_token(&mut cmd);
     let status = log.run(&mut cmd).context("failed to run git")?;
     ensure!(status.success(), "git failed ({status})");
     Ok(())
-}
-
-fn git_output(dir: &Path, args: &[&str], env: &GitEnv) -> Result<String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).args(args);
-    env.apply(&mut cmd);
-    let out = cmd.output().context("failed to run git")?;
-    ensure!(
-        out.status.success(),
-        "git {} failed ({})",
-        args[0],
-        out.status
-    );
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::{self, TempDir};
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -280,7 +372,7 @@ mod tests {
     #[test]
     fn input_form() {
         assert_eq!(ok("  craft-fonts-ref: abc  \n"), Some("abc".into()));
-        assert_eq!(ok("craft-fonts-ref:\nx: y"), None);
+        assert!(resolve("craft-fonts-ref:\nx: y").is_err());
     }
 
     #[test]
@@ -292,10 +384,29 @@ mod tests {
     }
 
     #[test]
-    fn ref_before_repository_is_not_found() {
-        let wf =
-            "  - uses: x\n    with:\n      ref: abc\n      repository: storytold/craft-fonts\n";
-        assert_eq!(ok(wf), None);
+    fn ref_may_come_before_repository_and_values_may_be_quoted() {
+        for wf in [
+            "  - uses: x\n    with:\n      ref: abc\n      repository: storytold/craft-fonts\n",
+            "  - uses: x\n    with:\n      ref: 'abc'\n\n      # why\n      repository: \"storytold/craft-fonts\"\n",
+            "  - ref: abc\n    repository: 'Storytold/Craft-Fonts'\n",
+        ] {
+            assert_eq!(ok(wf), Some("abc".into()), "{wf}");
+        }
+    }
+
+    #[test]
+    fn commented_out_lines_are_ignored() {
+        assert_eq!(ok("# craft-fonts-ref: abc\n"), None);
+        assert_eq!(
+            ok("  # repository: storytold/craft-fonts\n  ref: abc\n"),
+            None
+        );
+        assert_eq!(
+            ok("  # - repository: storytold/craft-fonts\n  #   ref: abc\n"),
+            None
+        );
+        let wf = "  repository: storytold/craft-fonts\n  # ref: old\n  ref: abc\n";
+        assert_eq!(ok(wf), Some("abc".into()));
     }
 
     #[test]
@@ -309,9 +420,26 @@ mod tests {
     }
 
     #[test]
-    fn next_step_ends_the_fonts_step() {
-        let wf = "  - repository: storytold/craft-fonts\n  - name: n\n    ref: abc\n";
-        assert_eq!(ok(wf), None);
+    fn craft_fonts_without_a_ref_of_its_own_is_an_error() {
+        for wf in [
+            "  - repository: storytold/craft-fonts\n  - name: n\n    ref: abc\n",
+            "  - ref: abc\n  - with:\n      repository: storytold/craft-fonts\n",
+            "    with:\n      repository: storytold/craft-fonts\n    env:\n      ref: abc\n",
+            "    with: {repository: storytold/craft-fonts, ref: abc}\n",
+        ] {
+            let err = resolve(wf).unwrap_err().to_string();
+            assert!(err.contains("can't be told"), "{wf}: {err}");
+        }
+    }
+
+    #[test]
+    fn linked_workflow_is_not_read() {
+        let dir = TempDir::new();
+        let workflows = dir.join(".github/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        assert_eq!(craft_fonts_ref(&dir).unwrap(), None);
+        std::os::unix::fs::symlink(dir.join("gone"), workflows.join("release.yml")).unwrap();
+        assert!(craft_fonts_ref(&dir).is_err());
     }
 
     #[test]
@@ -509,5 +637,134 @@ mod tests {
         std::fs::write(cache.join("font"), "edited").unwrap();
         assert_eq!(prepare("main"), second);
         assert_eq!(std::fs::read_to_string(cache.join("font")).unwrap(), "two");
+    }
+
+    #[test]
+    fn new_sha_is_fetched_and_a_missing_ref_fails() {
+        let root = TempDir::new();
+        let cfg = testing::config(&root);
+        let origin = root.join("origin");
+        testing::init(&origin);
+        testing::commit(&origin, "font", "one");
+        testing::clone(&origin, &cfg.dest_dir.join("craft-fonts"));
+        let env = testing::git_env(&cfg);
+        let prepare = |git_ref| prepare_craft_fonts(&cfg, &env, git_ref, &mut Log::buffered());
+        prepare("main").unwrap();
+        let sha = testing::commit(&origin, "font", "two");
+        prepare(&sha).unwrap();
+        let font = cfg.craft_fonts_cache.join("font");
+        assert_eq!(std::fs::read_to_string(font).unwrap(), "two");
+        let err = prepare("gone").unwrap_err().to_string();
+        assert!(err.contains("origin has no commit gone"), "{err}");
+    }
+
+    #[test]
+    fn pull_request_refs_and_commits_on_no_branch_or_tag_are_refused() {
+        let root = TempDir::new();
+        let cfg = testing::config(&root);
+        let origin = root.join("origin");
+        testing::init(&origin);
+        testing::commit(&origin, "font", "one");
+        testing::clone(&origin, &cfg.dest_dir.join("craft-fonts"));
+        let env = testing::git_env(&cfg);
+        let prepare =
+            |git_ref: &str| prepare_craft_fonts(&cfg, &env, git_ref, &mut Log::buffered());
+        for git_ref in ["refs/pull/1/head", "pull/1/head"] {
+            let err = prepare(git_ref).unwrap_err().to_string();
+            assert!(err.contains("pull request"), "{err}");
+        }
+
+        // Like a fork's pull request: served by id, on no branch or tag.
+        testing::git(&origin, &["checkout", "--quiet", "--detach"]);
+        let loose = testing::commit(&origin, "font", "theirs");
+        testing::git(&origin, &["update-ref", "refs/pull/1/head", &loose]);
+        testing::git(&origin, &["checkout", "--quiet", "main"]);
+        let err = prepare(&loose).unwrap_err().to_string();
+        assert!(err.contains("on no branch or tag"), "{err}");
+
+        // Upstream's branches in the clone aren't the fork's.
+        let synced = cfg.dest_dir.join("craft-fonts");
+        testing::git(
+            &synced,
+            &["update-ref", "refs/remotes/upstream/main", &loose],
+        );
+        let err = prepare(&loose).unwrap_err().to_string();
+        assert!(err.contains("on no branch or tag"), "{err}");
+
+        testing::git(&origin, &["update-ref", "refs/tags/kept", &loose]);
+        prepare(&loose).unwrap();
+    }
+
+    #[test]
+    fn leftover_files_are_removed_only_from_our_cache() {
+        let root = TempDir::new();
+        let cfg = testing::config(&root);
+        let origin = root.join("origin");
+        testing::init(&origin);
+        testing::commit(&origin, "font", "one");
+        let synced = cfg.dest_dir.join("craft-fonts");
+        testing::clone(&origin, &synced);
+        let env = testing::git_env(&cfg);
+        let prepare = || prepare_craft_fonts(&cfg, &env, "main", &mut Log::buffered());
+        let cache = &cfg.craft_fonts_cache;
+        prepare().unwrap();
+
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "x").unwrap();
+        std::fs::write(cache.join("planted"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, cache.join("link")).unwrap();
+        testing::git(
+            &synced,
+            &["config", "core.worktree", outside.to_str().unwrap()],
+        );
+        prepare().unwrap();
+        assert!(!cache.join("planted").exists() && !cache.join("link").is_symlink());
+        assert!(cache.join(CACHE_MARKER).is_file() && outside.join("keep").is_file());
+        assert!(!outside.join("font").exists());
+        testing::git(&synced, &["config", "--unset", "core.worktree"]);
+
+        // A worktree the user made keeps its changes.
+        std::fs::remove_file(cache.join(CACHE_MARKER)).unwrap();
+        std::fs::write(cache.join("font"), "mine").unwrap();
+        let err = prepare().unwrap_err().to_string();
+        assert!(err.contains("craft-builder did not create it"), "{err}");
+        assert_eq!(std::fs::read_to_string(cache.join("font")).unwrap(), "mine");
+    }
+
+    #[test]
+    fn programs_planted_in_the_synced_clone_do_not_run() {
+        let root = TempDir::new();
+        let cfg = testing::config(&root);
+        let origin = root.join("origin");
+        testing::init(&origin);
+        testing::commit(&origin, "font", "one");
+        let synced = cfg.dest_dir.join("craft-fonts");
+        testing::clone(&origin, &synced);
+
+        let (hooks, ran) = (synced.join(".git/hooks"), root.join("ran"));
+        std::fs::create_dir_all(&hooks).unwrap();
+        let program = hooks.join("post-checkout");
+        std::fs::write(&program, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::copy(&program, hooks.join("reference-transaction")).unwrap();
+        testing::git(
+            &synced,
+            &["config", "core.fsmonitor", program.to_str().unwrap()],
+        );
+        testing::git(
+            &synced,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                program.to_str().unwrap(),
+            ],
+        );
+
+        let env = testing::git_env(&cfg);
+        for _ in 0..2 {
+            prepare_craft_fonts(&cfg, &env, "main", &mut Log::buffered()).unwrap();
+        }
+        assert!(!ran.exists());
     }
 }

@@ -37,11 +37,13 @@ Each phase runs across all repos before the next starts. Libraries are cloned an
    - `<name>-windows-x86_64.exe`
 
    An app needs:
-   - A `Cargo.lock` tracked by git.
+   - A `Cargo.lock` tracked by git, with the repo root as the cargo workspace root and crates.io as the only git-based registry.
    - The fork of each of its git dependencies in `libraries`.
-   - `craft-fonts` in `libraries`, if it embeds craft-fonts.
+   - `craft-fonts` in `libraries`, if it embeds craft-fonts, at a ref on one of its branches or tags.
 
-   An app without a binary named after its repo gets no files here and no release. If a git dependency comes from a fork on GitHub instead of a local clone, the app's `.cargo/config.toml` and `rust-toolchain.toml` aren't used when downloading crates.
+   An app without a binary named after its repo gets no files here and no release. If a git dependency comes from a fork on GitHub instead of a local clone, the app's `.cargo/config.toml` isn't used when downloading crates.
+
+   Apps share the build caches, so a hostile app could tamper with what a later one is built from. Only list apps you trust.
 
 4. **Release** each built app owned by `fork_owner` and built for both targets, with tag `v<version>-forked`. A draft release, or one missing an asset, is repaired on the next run, and the tag is moved to the released commit. If several releases share the tag, the published one (else the newest draft) is used and the other drafts are deleted.
 
@@ -59,7 +61,7 @@ Neither removes a path inside or containing `clone_dir`, `build_dir` or `CRAFT_F
 
 ## Token
 
-The GitHub token is the first non-empty of `GH_TOKEN`, `GITHUB_TOKEN`, or the output of `gh auth token`. No SSH key is needed. Builds never get the token, and can't read it from craft-builder's `/proc` entry.
+The GitHub token is the first non-empty of `GH_TOKEN`, `GITHUB_TOKEN`, or the output of `gh auth token`. No SSH key is needed. When building, `cargo fetch` can use it only for the configured forks, so a git dependency with a submodule in another private repo can't be fetched. craft-builder doesn't pass the token to builds, but they aren't sandboxed: they run as you, so a hostile one can reach your files and credentials, for example with `gh auth token`.
 
 ## Rate limits
 

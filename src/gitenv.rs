@@ -1,7 +1,7 @@
 //! Environment for child processes (git, cargo), applied per `Command`.
 //!
-//! The process environment is never mutated. Only git, and `cargo fetch` when a git dependency comes
-//! from a fork, get the GitHub token; cargo builds run untrusted build scripts and proc macros, so they get none.
+//! The process environment is never mutated. Only `cargo fetch` gets the GitHub token, when a git
+//! dependency comes from a fork; cargo builds run untrusted build scripts and proc macros, so they get none.
 
 use crate::config::Config;
 use std::fmt;
@@ -43,6 +43,8 @@ pub struct GitEnv {
     token: String,
     config: Vec<(String, String)>,
     vars: Vec<(String, String)>,
+    /// The `owner/name` repos the credential helper answers for.
+    token_repos: Vec<String>,
 }
 
 impl fmt::Debug for GitEnv {
@@ -78,9 +80,13 @@ impl GitEnv {
             token: token.to_owned(),
             config: Vec::new(),
             vars: Vec::new(),
+            token_repos: Vec::new(),
         };
         env.push_config("url.https://github.com/.insteadOf", "git@github.com:");
         env.push_config("url.https://github.com/.insteadOf", "ssh://git@github.com/");
+        // A build can write to a clone's `.git`, so nothing planted there may run in a later git command.
+        env.push_config("core.hooksPath", "/dev/null");
+        env.push_config("core.fsmonitor", "false");
         env.set("CARGO_TARGET_DIR", cfg.cargo_target_dir.to_string_lossy());
         env.set("RUSTC_WRAPPER", &cfg.rustc_wrapper);
         for (key, value) in sccache_vars(cfg) {
@@ -105,13 +111,23 @@ impl GitEnv {
         }
     }
 
-    /// For git children, and `cargo fetch` when a git dependency is redirected to a fork: the token and the env-var credential helper.
+    /// Lets the git of an [`GitEnv::apply`] child have the token for this GitHub repo, and no other.
+    pub fn allow_token_for(&mut self, repo: &str) {
+        self.token_repos.push(repo.to_owned());
+    }
+
+    /// For fetches made in this process.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// For `cargo fetch` when a git dependency is redirected to a fork: the token and the env-var credential helper.
     pub fn apply(&self, cmd: &mut Command) {
         self.apply_with(cmd, true);
     }
 
-    /// For cargo builds and metadata: no token variable and no credential helper.
-    pub fn apply_cargo(&self, cmd: &mut Command) {
+    /// For cargo builds and metadata, and git commands that stay local: no token variable and no credential helper.
+    pub fn apply_without_token(&self, cmd: &mut Command) {
         self.apply_with(cmd, false);
     }
 
@@ -127,16 +143,28 @@ impl GitEnv {
         cmd.envs(self.vars.iter().map(|(k, v)| (k, v)));
         cmd.env("GIT_TERMINAL_PROMPT", "0");
         cmd.envs(HTTP_LOW_SPEED);
-        const KEY: &str = "credential.https://github.com.helper";
-        let mut helpers = vec![(KEY.to_owned(), String::new())];
+        // An empty helper drops the ones configured before it.
+        let mut credentials = vec![(
+            "credential.https://github.com.helper".to_owned(),
+            String::new(),
+        )];
         if credentialed {
             cmd.env(TOKEN_VAR, &self.token);
-            helpers.push((KEY.to_owned(), CREDENTIAL_HELPER.to_owned()));
+            credentials.push(("credential.useHttpPath".to_owned(), "true".to_owned()));
+            // git matches a URL's path by whole segments, so `name` doesn't cover `name.git`. A helper for
+            // one repo is more specific than the reset above, so each needs its own.
+            for repo in &self.token_repos {
+                for suffix in ["", ".git"] {
+                    let key = format!("credential.https://github.com/{repo}{suffix}.helper");
+                    credentials.push((key.clone(), String::new()));
+                    credentials.push((key, CREDENTIAL_HELPER.to_owned()));
+                }
+            }
         }
-        let config = self.config.iter().chain(&helpers);
+        let config = self.config.iter().chain(&credentials);
         cmd.env(
             "GIT_CONFIG_COUNT",
-            (self.inherited_count + self.config.len() + helpers.len()).to_string(),
+            (self.inherited_count + self.config.len() + credentials.len()).to_string(),
         );
         for (i, (key, value)) in config.enumerate() {
             let n = self.inherited_count + i;
@@ -189,7 +217,9 @@ pub fn assert_no_token(cmd: &Command) {
 mod tests {
     use super::*;
     use crate::cli::Options;
+    use std::io::Write;
     use std::path::Path;
+    use std::process::Stdio;
 
     type Vars = std::collections::HashMap<String, Option<String>>;
 
@@ -197,8 +227,8 @@ mod tests {
         vars_of(|cmd| env.apply(cmd))
     }
 
-    fn cargo_env_of(env: &GitEnv) -> Vars {
-        vars_of(|cmd| env.apply_cargo(cmd))
+    fn env_without_token_of(env: &GitEnv) -> Vars {
+        vars_of(|cmd| env.apply_without_token(cmd))
     }
 
     fn vars_of(apply: impl Fn(&mut Command)) -> Vars {
@@ -233,7 +263,7 @@ mod tests {
         let mut env = base(3);
         env.push_config("a.b", "c");
         let vars = env_of(&env);
-        assert_eq!(vars["GIT_CONFIG_COUNT"].as_deref(), Some("8"));
+        assert_eq!(vars["GIT_CONFIG_COUNT"].as_deref(), Some("10"));
         assert_eq!(
             vars["GIT_CONFIG_KEY_3"].as_deref(),
             Some("url.https://github.com/.insteadOf")
@@ -242,15 +272,15 @@ mod tests {
             vars["GIT_CONFIG_VALUE_3"].as_deref(),
             Some("git@github.com:")
         );
-        assert_eq!(vars["GIT_CONFIG_KEY_5"].as_deref(), Some("a.b"));
+        assert_eq!(vars["GIT_CONFIG_KEY_7"].as_deref(), Some("a.b"));
         assert!(!vars.contains_key("GIT_CONFIG_KEY_2"));
-        assert!(!vars.contains_key("GIT_CONFIG_KEY_8"));
+        assert!(!vars.contains_key("GIT_CONFIG_KEY_10"));
     }
 
     #[test]
     fn base_vars_and_cleared_fonts_vars() {
         let vars = env_of(&base(0));
-        assert_eq!(vars["GIT_CONFIG_COUNT"].as_deref(), Some("4"));
+        assert_eq!(vars["GIT_CONFIG_COUNT"].as_deref(), Some("6"));
         assert_eq!(vars["GIT_TERMINAL_PROMPT"].as_deref(), Some("0"));
         assert_eq!(vars[TOKEN_VAR].as_deref(), Some("tok"));
         assert_eq!(vars["RUSTC_WRAPPER"].as_deref(), Some("sccache"));
@@ -305,23 +335,64 @@ mod tests {
 
     #[test]
     fn git_children_get_token_and_env_helper() {
-        let vars = env_of(&base(0));
+        let mut env = base(0);
+        env.allow_token_for("o/r");
+        let vars = env_of(&env);
         assert_eq!(vars[TOKEN_VAR].as_deref(), Some("tok"));
+        assert_eq!(vars["GIT_CONFIG_COUNT"].as_deref(), Some("10"));
         assert_eq!(
-            vars["GIT_CONFIG_VALUE_3"].as_deref(),
+            vars["GIT_CONFIG_KEY_7"].as_deref(),
+            Some("credential.https://github.com/o/r.helper")
+        );
+        assert_eq!(
+            vars["GIT_CONFIG_VALUE_7"].as_deref(),
             Some(CREDENTIAL_HELPER)
         );
     }
 
     #[test]
+    fn helper_answers_only_for_the_allowed_repos() {
+        let mut env = base(0);
+        env.allow_token_for("o/r");
+        let gives_token = |url: &str| {
+            let mut cmd = Command::new("git");
+            env.apply(&mut cmd);
+            cmd.args(["credential", "fill"])
+                .envs([
+                    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                    ("GIT_CONFIG_NOSYSTEM", "1"),
+                ])
+                .envs([("GIT_ASKPASS", ""), ("SSH_ASKPASS", "")])
+                .current_dir("/")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let mut child = cmd.spawn().unwrap();
+            writeln!(child.stdin.take().unwrap(), "url={url}\n").unwrap();
+            let out = child.wait_with_output().unwrap().stdout;
+            String::from_utf8(out).unwrap().contains("password=tok")
+        };
+        for url in ["https://github.com/o/r", "https://github.com/o/r.git"] {
+            assert!(gives_token(url), "{url}");
+        }
+        for url in [
+            "https://github.com/o/r-x",
+            "https://github.com/o/other",
+            "https://github.com",
+        ] {
+            assert!(!gives_token(url), "{url}");
+        }
+    }
+
+    #[test]
     fn cargo_gets_no_token_and_no_credential_helper() {
         let mut cmd = Command::new("true");
-        base(0).apply_cargo(&mut cmd);
+        base(0).apply_without_token(&mut cmd);
         assert_no_token(&cmd);
-        let vars = cargo_env_of(&base(0));
-        assert_eq!(vars["GIT_CONFIG_COUNT"].as_deref(), Some("3"));
-        assert_eq!(vars["GIT_CONFIG_VALUE_2"].as_deref(), Some(""));
-        assert!(!vars.contains_key("GIT_CONFIG_KEY_3"));
+        let vars = env_without_token_of(&base(0));
+        assert_eq!(vars["GIT_CONFIG_COUNT"].as_deref(), Some("5"));
+        assert_eq!(vars["GIT_CONFIG_VALUE_4"].as_deref(), Some(""));
+        assert!(!vars.contains_key("GIT_CONFIG_KEY_5"));
         assert_eq!(vars["GIT_TERMINAL_PROMPT"].as_deref(), Some("0"));
     }
 

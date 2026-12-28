@@ -1,19 +1,16 @@
-//! Git operations on local clones (git2; the git CLI only where noted).
+//! Git operations on local clones, through git2.
 //!
 //! git2 ignores `GIT_CONFIG_*`, so URLs go through [`rewrite_url`] and
 //! network operations use [`callbacks`].
 
-use crate::gitenv::GitEnv;
 use crate::repo::RepoItem;
-use crate::report::Log;
 use anyhow::{Context, Result, bail, ensure};
 use git2::build::{CheckoutBuilder, RepoBuilder};
 use git2::{
-    AutotagOption, Commit, Cred, FetchOptions, FetchPrune, Oid, RemoteCallbacks, Repository,
-    ResetType,
+    AutotagOption, Commit, Cred, ErrorCode, FetchOptions, FetchPrune, Oid, RemoteCallbacks,
+    Repository, ResetType, StatusOptions,
 };
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Rewrite `git@github.com:x/y` and `ssh://git@github.com/x/y` to `https://github.com/x/y`.
 pub fn rewrite_url(url: &str) -> String {
@@ -84,12 +81,7 @@ pub fn ensure_origin(dir: &Path, repo: &str) -> Result<()> {
 /// Clones `item` over https; forks also get an `upstream` remote, fetched from the parent.
 pub fn clone_repo(item: &RepoItem, dest: &Path, token: &str) -> Result<()> {
     let url = format!("https://github.com/{}.git", item.repo);
-    let mut fetch = FetchOptions::new();
-    fetch.remote_callbacks(callbacks(token));
-    let repo = RepoBuilder::new()
-        .fetch_options(fetch)
-        .clone(&url, dest)
-        .with_context(|| format!("failed to clone {url}"))?;
+    let repo = clone_branch(&url, &item.branch, dest, token)?;
 
     if item.is_fork {
         let branch = &item.branch;
@@ -105,32 +97,50 @@ pub fn clone_repo(item: &RepoItem, dest: &Path, token: &str) -> Result<()> {
     Ok(())
 }
 
-/// Bring local `branch` up to date with `origin`: ff-only unless `force`; also fetches tags.
-pub fn update_local(dest: &Path, branch: &str, force: bool, token: &str) -> Result<()> {
+/// Clones `url` into `dest` with `branch` checked out, whatever the remote's default is.
+fn clone_branch(url: &str, branch: &str, dest: &Path, token: &str) -> Result<Repository> {
+    let mut fetch = FetchOptions::new();
+    fetch.remote_callbacks(callbacks(token));
+    RepoBuilder::new()
+        .fetch_options(fetch)
+        .branch(branch)
+        .clone(url, dest)
+        .with_context(|| format!("failed to clone {url}"))
+}
+
+/// Bring the checked-out `branch` up to date with `origin`: ff-only unless `force`; also fetches tags.
+/// Returns the tags left alone because they differ from `origin`'s, which `force` overwrites;
+/// `-forked` release tags always follow `origin`.
+pub fn update_local(dest: &Path, branch: &str, force: bool, token: &str) -> Result<Vec<String>> {
+    ensure!(
+        head_branch(dest)?.as_deref() == Some(branch),
+        "{} does not have {branch} checked out",
+        dest.display()
+    );
     let repo = Repository::open(dest)?;
-    fetch_all(&repo, token)?;
-    fetch_tags(&repo, token)?;
+    fetch_remotes(&repo, token)?;
+    let kept_tags = fetch_tags(&repo, force, token)?;
 
     let target = repo
         .revparse_single(&format!("refs/remotes/origin/{branch}"))
         .with_context(|| format!("origin/{branch} not found"))?
         .peel_to_commit()?;
 
-    if head_branch(dest)?.as_deref() == Some(branch) {
-        if force {
-            repo.reset(target.as_object(), ResetType::Hard, None)?;
-        } else {
-            fast_forward_checked_out(&repo, &target)?;
-        }
+    if force {
+        repo.reset(target.as_object(), ResetType::Hard, None)?;
     } else {
-        update_branch_ref(&repo, branch, &target, force)?;
+        fast_forward_checked_out(&repo, &target)?;
     }
-    Ok(())
+    Ok(kept_tags)
 }
 
-fn fetch_all(repo: &Repository, token: &str) -> Result<()> {
-    for name in repo.remotes()?.iter().flatten().flatten() {
-        let remote = repo.find_remote(name)?;
+fn fetch_remotes(repo: &Repository, token: &str) -> Result<()> {
+    for name in ["origin", "upstream"] {
+        let remote = match repo.find_remote(name) {
+            Ok(remote) => remote,
+            Err(err) if err.code() == ErrorCode::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
         let Ok(url) = remote.url() else { continue };
         let refspecs: Vec<String> = remote
             .fetch_refspecs()?
@@ -149,15 +159,42 @@ fn fetch_all(repo: &Repository, token: &str) -> Result<()> {
     Ok(())
 }
 
-fn fetch_tags(repo: &Repository, token: &str) -> Result<()> {
+/// Fetches the tags of `origin`; returns those kept because they differ and `force` is off.
+fn fetch_tags(repo: &Repository, force: bool, token: &str) -> Result<Vec<String>> {
+    // libgit2 moves a tag forward even without `+`, so they are fetched aside and compared here.
+    const ASIDE: &str = "refs/craft-builder/tags/";
     let origin = repo.find_remote("origin")?;
     let url = origin.url().context("origin has no URL")?;
     let mut opts = FetchOptions::new();
     opts.remote_callbacks(callbacks(token));
     opts.download_tags(AutotagOption::None);
+    opts.prune(FetchPrune::On);
     repo.remote_anonymous(&rewrite_url(url))?
-        .fetch(&["+refs/tags/*:refs/tags/*"], Some(&mut opts), None)
-        .context("failed to fetch tags from origin")
+        .fetch(&[format!("+refs/tags/*:{ASIDE}*")], Some(&mut opts), None)
+        .context("failed to fetch tags from origin")?;
+
+    let mut kept = Vec::new();
+    let fetched: Vec<_> = repo
+        .references_glob(&format!("{ASIDE}*"))?
+        .collect::<Result<_, _>>()?;
+    for mut aside in fetched {
+        let (Ok(name), Some(target)) = (aside.name(), aside.target()) else {
+            continue;
+        };
+        let name = name.trim_start_matches(ASIDE).to_owned();
+        let tag = format!("refs/tags/{name}");
+        match repo.refname_to_id(&tag) {
+            Ok(local) if local == target => {}
+            // A release moves its own tag, so origin's is the right one.
+            Ok(_) if !force && !name.ends_with("-forked") => kept.push(name),
+            Err(err) if err.code() != ErrorCode::NotFound => return Err(err.into()),
+            _ => {
+                repo.reference(&tag, target, true, "fetch: update tag")?;
+            }
+        }
+        aside.delete()?;
+    }
+    Ok(kept)
 }
 
 fn fast_forward_checked_out(repo: &Repository, target: &Commit) -> Result<()> {
@@ -177,34 +214,22 @@ fn fast_forward_checked_out(repo: &Repository, target: &Commit) -> Result<()> {
     {
         // The safe checkout only touched paths without local changes, so forcing them back is lossless.
         let diff = repo.diff_tree_to_tree(Some(&old_tree), Some(&target.tree()?), None)?;
-        let mut restore = CheckoutBuilder::new();
-        restore.force();
-        for delta in diff.deltas() {
-            for file in [delta.old_file(), delta.new_file()] {
-                if let Some(path) = file.path() {
-                    restore.path(path);
+        // A checkout given no paths restores every file.
+        if diff.deltas().len() > 0 {
+            let mut restore = CheckoutBuilder::new();
+            restore.force().disable_pathspec_match(true);
+            for delta in diff.deltas() {
+                for file in [delta.old_file(), delta.new_file()] {
+                    if let Some(path) = file.path() {
+                        restore.path(path);
+                    }
                 }
             }
+            repo.checkout_tree(old_tree.as_object(), Some(&mut restore))
+                .context("failed to restore the worktree")?;
         }
-        repo.checkout_tree(old_tree.as_object(), Some(&mut restore))
-            .context("failed to restore the worktree")?;
         return Err(err).context("failed to move the branch");
     }
-    Ok(())
-}
-
-fn update_branch_ref(repo: &Repository, branch: &str, target: &Commit, force: bool) -> Result<()> {
-    let name = format!("refs/heads/{branch}");
-    if let Ok(existing) = repo.find_reference(&name) {
-        let current = existing.peel_to_commit()?.id();
-        if current == target.id() {
-            return Ok(());
-        }
-        if !force && !repo.graph_descendant_of(target.id(), current)? {
-            bail!("{branch} cannot be fast-forwarded to origin/{branch} (non-fast-forward)");
-        }
-    }
-    repo.reference(&name, target.id(), true, "fetch: update branch")?;
     Ok(())
 }
 
@@ -234,23 +259,52 @@ pub fn is_tracked(dir: &Path, path: &str) -> Result<bool> {
     Ok(index.get_path(Path::new(path), 0).is_some())
 }
 
+/// Modified, staged and (if `untracked`) untracked paths in the working tree of `dir`; ignored files don't count.
+pub fn uncommitted_paths(dir: &Path, untracked: bool) -> Result<Vec<String>> {
+    let repo = Repository::open(dir)?;
+    let mut options = StatusOptions::new();
+    options.include_untracked(untracked).include_ignored(false);
+    let statuses = repo.statuses(Some(&mut options))?;
+    Ok(statuses
+        .iter()
+        .map(|entry| String::from_utf8_lossy(entry.path_bytes()).into_owned())
+        .collect())
+}
+
+/// Whether `commit` is in the history of `head`; false if the clone doesn't have it.
+pub fn contains(dir: &Path, head: &str, commit: &str) -> Result<bool> {
+    let repo = Repository::open(dir)?;
+    let (head, commit) = (Oid::from_str(head)?, Oid::from_str(commit)?);
+    Ok(repo.find_commit(commit).is_ok() && repo.graph_descendant_of(head, commit)?)
+}
+
 /// Absolute git common dir of `dir`, `None` on error.
 pub fn git_common_dir(dir: &Path) -> Option<PathBuf> {
     let repo = Repository::open(dir).ok()?;
     repo.commondir().canonicalize().ok()
 }
 
-/// `git fetch --quiet origin <refs...>` via the CLI, since git2 cannot fetch raw shas.
-pub fn fetch_cli(dir: &Path, refs: &[&str], env: &GitEnv, log: &mut Log) -> Result<()> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(dir)
-        .args(["fetch", "--quiet", "--", "origin"])
-        .args(refs);
-    env.apply(&mut cmd);
-    let status = log.run(&mut cmd).context("failed to run git")?;
-    ensure!(status.success(), "git fetch failed ({status})");
-    Ok(())
+/// Fetches `git_ref` (a name or full commit sha) from `origin` and returns its commit. Not the git CLI: a build can
+/// write to the clone's config, and git would run programs named there with the token in their environment.
+pub fn fetch_ref(dir: &Path, git_ref: &str, token: &str) -> Result<String> {
+    let repo = Repository::open(dir)?;
+    let origin = repo.find_remote("origin")?;
+    let url = origin.url().context("origin has no URL")?;
+    // libgit2 ignores a name the remote doesn't have, which could leave an older result behind.
+    if let Err(err) = std::fs::remove_file(repo.path().join("FETCH_HEAD"))
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err).context("failed to clear FETCH_HEAD");
+    }
+    let mut opts = FetchOptions::new();
+    opts.remote_callbacks(callbacks(token));
+    opts.download_tags(AutotagOption::None);
+    repo.remote_anonymous(&rewrite_url(url))?
+        .fetch(&[git_ref], Some(&mut opts), None)
+        .with_context(|| format!("failed to fetch {git_ref} from origin"))?;
+    let is_sha = git_ref.len() == 40 && git_ref.bytes().all(|b| b.is_ascii_hexdigit());
+    let fetched = if is_sha { git_ref } else { "FETCH_HEAD" };
+    rev_parse(dir, fetched).with_context(|| format!("origin has no commit {git_ref}"))
 }
 
 #[cfg(test)]
@@ -353,7 +407,7 @@ mod tests {
         (origin, clone)
     }
 
-    fn update(clone: &Path, branch: &str, force: bool) -> Result<()> {
+    fn update(clone: &Path, branch: &str, force: bool) -> Result<Vec<String>> {
         update_local(clone, branch, force, "tok")
     }
 
@@ -368,26 +422,6 @@ mod tests {
         );
         assert!(clone.join("b").exists());
         update(&clone, "main", false).unwrap();
-    }
-
-    #[test]
-    fn updates_branch_that_is_not_checked_out() {
-        let (origin, clone) = origin_and_clone();
-        git(&origin, &["branch", "dev"]);
-        git(&origin, &["checkout", "-q", "dev"]);
-        commit(&origin, "b", "two");
-        update(&clone, "dev", false).unwrap();
-        assert_eq!(
-            rev_parse(&clone, "dev").unwrap(),
-            rev_parse(&origin, "dev").unwrap()
-        );
-        assert_eq!(head_branch(&clone).unwrap().as_deref(), Some("main"));
-        commit(&origin, "c", "three");
-        update(&clone, "dev", false).unwrap();
-        assert_eq!(
-            rev_parse(&clone, "dev").unwrap(),
-            rev_parse(&origin, "dev").unwrap()
-        );
     }
 
     #[test]
@@ -406,23 +440,25 @@ mod tests {
     }
 
     #[test]
-    fn diverged_other_branch_fails_without_force_and_moves_with_it() {
+    fn refuses_a_branch_that_is_not_checked_out() {
         let (origin, clone) = origin_and_clone();
-        git(&clone, &["checkout", "-q", "-b", "dev"]);
-        commit(&clone, "local", "local");
-        git(&clone, &["checkout", "-q", "main"]);
-        git(&origin, &["checkout", "-q", "-b", "dev"]);
-        commit(&origin, "b", "remote");
-        assert!(update(&clone, "dev", false).is_err());
-        update(&clone, "dev", true).unwrap();
-        assert_eq!(
-            rev_parse(&clone, "dev").unwrap(),
-            rev_parse(&origin, "dev").unwrap()
-        );
+        commit(&origin, "b", "two");
+        for args in [
+            &["checkout", "-q", "-b", "other"][..],
+            &["checkout", "-q", "--detach"],
+        ] {
+            git(&clone, args);
+            let refs = git(&clone, &["show-ref"]);
+            for force in [false, true] {
+                let err = update(&clone, "main", force).unwrap_err().to_string();
+                assert!(err.contains("does not have main checked out"), "{err}");
+            }
+            assert_eq!(git(&clone, &["show-ref"]), refs);
+        }
     }
 
     #[test]
-    fn fetch_all_prunes_deleted_remote_branches() {
+    fn fetch_prunes_deleted_remote_branches() {
         let (origin, clone) = origin_and_clone();
         git(&origin, &["branch", "gone"]);
         update(&clone, "main", false).unwrap();
@@ -454,6 +490,70 @@ mod tests {
         assert!(git(&clone, &["status", "--porcelain"]).is_empty());
     }
 
+    /// Edits `a` and updates `main` with its ref locked, so it fails after the checkout; returns `a`.
+    fn edit_after_failed_ref_update(clone: &Path) -> String {
+        std::fs::write(clone.join("a"), "mine").unwrap();
+        std::fs::write(clone.join(".git/refs/heads/main.lock"), "").unwrap();
+        assert!(update(clone, "main", false).is_err());
+        std::fs::read_to_string(clone.join("a")).unwrap()
+    }
+
+    #[test]
+    fn failed_ref_update_to_an_empty_commit_keeps_local_changes() {
+        let (origin, clone) = origin_and_clone();
+        git(&origin, &["commit", "-q", "--allow-empty", "-m", "empty"]);
+        assert_eq!(edit_after_failed_ref_update(&clone), "mine");
+    }
+
+    #[test]
+    fn failed_ref_update_restores_literal_paths_only() {
+        let (origin, clone) = origin_and_clone();
+        // As a pattern, this name would also match `a`.
+        commit(&origin, "[a]", "two");
+        assert_eq!(edit_after_failed_ref_update(&clone), "mine");
+        assert!(!clone.join("[a]").exists());
+    }
+
+    #[test]
+    fn only_origin_and_upstream_are_fetched() {
+        let (origin, clone) = origin_and_clone();
+        let url = origin.to_str().unwrap();
+        git(&clone, &["remote", "add", "upstream", url]);
+        git(&clone, &["remote", "add", "other", "../missing"]);
+        update(&clone, "main", false).unwrap();
+        assert_eq!(
+            rev_parse(&clone, "upstream/main").unwrap(),
+            rev_parse(&origin, "HEAD").unwrap()
+        );
+    }
+
+    #[test]
+    fn differing_local_tag_is_kept_unless_forced() {
+        let (origin, clone) = origin_and_clone();
+        let tag = |args: &[&str]| {
+            git(
+                &origin,
+                &[&["-c", "tag.gpgSign=false", "tag"], args].concat(),
+            )
+        };
+        tag(&["v1"]);
+        tag(&["v1-forked"]);
+        update(&clone, "main", false).unwrap();
+        let old = rev_parse(&clone, "v1").unwrap();
+        // A descendant of the old target, which libgit2 moves to even without `+`.
+        let new = commit(&origin, "b", "two");
+        tag(&["-f", "v1"]);
+        tag(&["-f", "v1-forked"]);
+        tag(&["-a", "v2", "-m", "v2"]);
+        assert_eq!(update(&clone, "main", false).unwrap(), ["v1"]);
+        assert_eq!(rev_parse(&clone, "v1").unwrap(), old);
+        assert_eq!(rev_parse(&clone, "v1-forked").unwrap(), new);
+        assert_eq!(rev_parse(&clone, "v2").unwrap(), new);
+        assert!(update(&clone, "main", true).unwrap().is_empty());
+        assert_eq!(rev_parse(&clone, "v1").unwrap(), new);
+        assert!(git(&clone, &["for-each-ref", "refs/craft-builder"]).is_empty());
+    }
+
     #[test]
     fn fast_forward_keeps_unrelated_local_changes() {
         let (origin, clone) = origin_and_clone();
@@ -462,6 +562,15 @@ mod tests {
         update(&clone, "main", false).unwrap();
         assert!(clone.join("b").exists());
         assert_eq!(std::fs::read_to_string(clone.join("a")).unwrap(), "mine");
+    }
+
+    #[test]
+    fn clone_checks_out_the_given_branch() {
+        let (origin, clone) = origin_and_clone();
+        git(&origin, &["checkout", "-q", "-b", "mine"]);
+        let dest = clone.with_file_name("other");
+        clone_branch(origin.to_str().unwrap(), "main", &dest, "tok").unwrap();
+        assert_eq!(head_branch(&dest).unwrap().as_deref(), Some("main"));
     }
 
     #[test]

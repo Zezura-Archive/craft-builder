@@ -1,11 +1,11 @@
 //! One cargo build for one target.
 
-use super::create_private_dir;
 use super::kind::{BuildKind, RepoBuild};
+use super::{create_private_dir, open_regular_file, root_lock_args};
 use crate::config::Config;
 use crate::gitenv::GitEnv;
 use crate::report::{CARGO_TIMEOUT, Log};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
@@ -78,7 +78,8 @@ impl Staging {
             .into_iter()
             .map(|file| {
                 let src = build_dir.join(name).join(&file);
-                let mut original = open_regular_file(&src)?;
+                let mut original = open_regular_file(&src)
+                    .context("build succeeded but its binary can't be used")?;
                 let staged = self.0.join(&file);
                 let mut copy = OpenOptions::new()
                     .read(true)
@@ -144,7 +145,8 @@ pub fn build_target(
 
     let file = format!("{name}{}", target.suffix);
     let out = target_dir.join(target.triple).join("release").join(&file);
-    let mut binary = open_regular_file(&out)?;
+    let mut binary =
+        open_regular_file(&out).context("build succeeded but its binary can't be used")?;
     let dest_dir = cfg.build_dir.join(name);
     std::fs::create_dir_all(&dest_dir)?;
     let dest = dest_dir.join(asset_name(name, target));
@@ -154,33 +156,18 @@ pub fn build_target(
     Ok(())
 }
 
-/// Build code could leave a symlink to a local secret where the binary belongs. Opening without following
-/// links and checking the open handle, which is then the only thing read, leaves no gap to swap the file in.
-/// `O_NONBLOCK` keeps a FIFO from blocking the open.
-fn open_regular_file(path: &Path) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| {
-            format!(
-                "build succeeded but {} is unreadable or a symlink",
-                path.display()
-            )
-        })?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "build succeeded but {} is not a regular file.",
-        path.display()
-    );
-    Ok(file)
-}
-
-/// Like `fs::copy` from an open file: contents and permissions.
+/// Like `fs::copy` from an open file: contents and permissions. Writes a new file and renames it over `dest`,
+/// so a link planted there isn't written through and a failed copy leaves no partial binary.
 fn copy_file(src: &mut File, dest: &Path) -> std::io::Result<()> {
-    let mut out = File::create(dest)?;
-    std::io::copy(src, &mut out)?;
-    out.set_permissions(src.metadata()?.permissions())
+    let tmp = dest.with_extension(format!("{}.tmp", std::process::id()));
+    let mut out = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let result = std::io::copy(src, &mut out)
+        .and_then(|_| out.set_permissions(src.metadata()?.permissions()))
+        .and_then(|()| std::fs::rename(&tmp, dest));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// The build runs untrusted build scripts: no token, and `cargo fetch` has already downloaded everything.
@@ -192,8 +179,8 @@ fn build_command(
     target_dir: &Path,
 ) -> Command {
     let mut cmd = Command::new("cargo");
-    cmd.args(args).current_dir(dir);
-    env.apply_cargo(&mut cmd);
+    cmd.args(args).args(root_lock_args(dir)).current_dir(dir);
+    env.apply_without_token(&mut cmd);
     cmd.env("CARGO_TARGET_DIR", target_dir);
     cmd.envs(target.extra_env.iter().copied());
     cmd
@@ -354,7 +341,13 @@ mod tests {
         let (src, dest) = (dir.join("src"), dir.join("dest"));
         std::fs::write(&src, "elf").unwrap();
         std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let victim = dest.with_extension("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let _ = std::fs::remove_file(&dest);
+        std::os::unix::fs::symlink(&victim, &dest).unwrap();
         copy_file(&mut open_regular_file(&src).unwrap(), &dest).unwrap();
+        assert!(!dest.is_symlink(), "the link is replaced, not followed");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
         let copied = (std::fs::read(&dest).unwrap(), dest.metadata().unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(copied.0, b"elf");

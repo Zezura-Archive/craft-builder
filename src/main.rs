@@ -40,7 +40,8 @@ fn main() -> ExitCode {
 }
 
 /// Makes `/proc/<pid>/environ` unreadable to other processes, so a build script can't read a
-/// token that came from `GH_TOKEN` or `GITHUB_TOKEN`. Children are unaffected: `execve` resets
+/// token that came from `GH_TOKEN` or `GITHUB_TOKEN` there. Builds aren't sandboxed, so this closes
+/// only the easiest way to the token. Children are unaffected: `execve` resets
 /// the flag.
 fn hide_environment() {
     // SAFETY: `prctl(PR_SET_DUMPABLE, 0)` takes only integer arguments and touches no memory.
@@ -121,17 +122,9 @@ async fn run() -> Result<ExitCode> {
         .await,
     );
 
-    let mut env = GitEnv::new(&ctx.cfg, &ctx.token);
+    let env = GitEnv::new(&ctx.cfg, &ctx.token);
     if ctx.cfg.build {
-        build_phase(
-            &ctx,
-            &mut env,
-            &all_items,
-            items.len(),
-            &synced,
-            &mut failures,
-        )
-        .await;
+        build_phase(&ctx, &env, &all_items, items.len(), &synced, &mut failures).await;
         report::sccache_stats(&ctx.cfg);
     }
 
@@ -206,13 +199,13 @@ async fn step_phase(
 /// Buffered output and success of one release, keyed by the repo's index in the synced list.
 type ReleaseDone = (usize, String, bool);
 
-/// Git rewrites over all repos, then build each synced app serially.
+/// Find where git dependencies come from, then build each synced app serially.
 /// With release enabled, each built app owned by `fork_owner` is released in the
 /// background (one release at a time) while the next app builds. Release output
 /// is printed between builds, never during one.
 async fn build_phase(
     ctx: &Arc<Ctx>,
-    env: &mut GitEnv,
+    env: &GitEnv,
     all_items: &[RepoItem],
     selected: usize,
     synced: &[RepoItem],
@@ -226,7 +219,7 @@ async fn build_phase(
             synced.len()
         ));
     }
-    let sources = deps::setup_rewrites(all_items, &ctx.cfg.dest_dir, env, &mut log);
+    let sources = deps::find_sources(all_items, &ctx.cfg.dest_dir, &mut log);
 
     let staging = match ctx
         .cfg
