@@ -63,7 +63,7 @@ The GitHub token is the first non-empty of `GH_TOKEN`, `GITHUB_TOKEN`, or the ou
 
 ## Rate limits
 
-When GitHub rate-limits a request, craft-builder waits for the reset and retries, announcing the wait. If the reset is more than 5 minutes away it stops the run instead, naming the reset time; run it again after that.
+When GitHub rate-limits a request, craft-builder waits for the reset and retries, announcing the wait. If the reset is more than 5 minutes away it stops the run instead, naming the reset time; run it again after that. The first lookup of the listed repos doesn't wait: if it is rate-limited, the run stops with GitHub's message.
 
 ## Access checks
 

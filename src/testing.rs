@@ -4,6 +4,7 @@ use crate::cli::Options;
 use crate::config::Config;
 use crate::context::Ctx;
 use crate::gitenv::GitEnv;
+use crate::github::Clients;
 use crate::repo::{RepoItem, RepoKind};
 use octocrab::Octocrab;
 use octocrab::service::middleware::retry::RetryConfig;
@@ -116,9 +117,11 @@ pub fn git_env(cfg: &Config) -> GitEnv {
 }
 
 /// A GitHub API on localhost. Each scripted reply answers one request for its route, in order;
-/// a request without one gets a 404 with the message `unscripted`.
+/// a request without one gets a 404 with the message `unscripted`. A comparison without one says
+/// `behind` instead, and isn't recorded.
 pub struct FakeGitHub {
     pub client: Octocrab,
+    pub base: String,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
@@ -142,6 +145,7 @@ impl FakeGitHub {
             })
             .collect();
         let scopes = scopes.to_owned();
+        let server = base.clone();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
         std::thread::spawn(move || {
@@ -149,12 +153,17 @@ impl FakeGitHub {
                 let mut stream = stream.unwrap();
                 let (route, body) = read_request(&stream);
                 let request = format!("{route} {body}").trim_end().to_owned();
-                seen.lock().unwrap().push(request);
-                let (status, body) = match replies.iter().position(|(r, ..)| *r == route) {
+                let scripted = replies.iter().position(|(r, ..)| *r == route);
+                let comparison = scripted.is_none() && route.contains("/compare/");
+                if !comparison {
+                    seen.lock().unwrap().push(request);
+                }
+                let (status, body) = match scripted {
                     Some(i) => {
                         let (_, status, body) = replies.remove(i);
                         (status, body)
                     }
+                    None if comparison => (200, json!({ "status": "behind" }).to_string()),
                     None => (404, json!({ "message": "unscripted" }).to_string()),
                 };
                 // A 204 has no body, not even an empty JSON object.
@@ -168,12 +177,16 @@ impl FakeGitHub {
             }
         });
         let client = Octocrab::builder()
-            .base_uri(base)
+            .base_uri(server)
             .unwrap()
             .add_retry_config(RetryConfig::None)
             .build()
             .unwrap();
-        Self { client, requests }
+        Self {
+            client,
+            base,
+            requests,
+        }
     }
 
     /// `METHOD path body` of every request so far.
@@ -184,7 +197,10 @@ impl FakeGitHub {
     pub fn ctx(&self, cfg: Config) -> Ctx {
         Ctx {
             cfg,
-            gh: self.client.clone(),
+            gh: Clients {
+                api: self.client.clone(),
+                uploads: self.client.clone(),
+            },
             token: "tok".into(),
             gh_user: "me".into(),
         }
