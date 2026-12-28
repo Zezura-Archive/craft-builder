@@ -26,7 +26,7 @@ On WSL, a warning is printed when `clone_dir`, `CARGO_TARGET_DIR` or `SCCACHE_DI
 
 ## Phases
 
-Cloning and syncing run across all repos before building starts, libraries first. Each app is then released as soon as it is built, while the next one builds.
+Cloning and syncing run across all repos before building starts, libraries first. Each app is then released as soon as it is built, while the next one builds. Only one run can be active at a time.
 
 1. **Clone** missing repos into `clone_dir/<name>`.
 

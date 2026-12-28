@@ -14,6 +14,8 @@ pub mod context;
 pub mod git;
 pub mod gitenv;
 pub mod github;
+pub mod lock;
+pub mod preview;
 pub mod repo;
 pub mod report;
 pub mod sync;

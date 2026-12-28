@@ -23,6 +23,7 @@ pub struct Options {
     /// `--config` file; `None` means the default location.
     pub config: Option<PathBuf>,
     pub keep_cache: bool,
+    pub dry_run: bool,
 }
 
 impl Default for Options {
@@ -34,6 +35,7 @@ impl Default for Options {
             jobs: None,
             config: None,
             keep_cache: false,
+            dry_run: false,
         }
     }
 }
@@ -76,6 +78,9 @@ struct Raw {
     /// Keep the build caches after a release run, so the next one builds faster.
     #[arg(long, conflicts_with_all = ["sync", "build", "clean"])]
     keep_cache: bool,
+    /// Show what a run would do to each repo, then exit; changes nothing locally or on GitHub.
+    #[arg(short = 'n', long, conflicts_with = "clean")]
+    dry_run: bool,
 }
 
 impl Options {
@@ -138,6 +143,7 @@ impl Options {
             jobs,
             config: raw.config,
             keep_cache: raw.keep_cache,
+            dry_run: raw.dry_run,
         })
     }
 }
@@ -183,16 +189,22 @@ mod tests {
     }
 
     #[test]
+    fn default_mode_is_release() {
+        let o = parse(&[]).unwrap();
+        assert_eq!(o.mode, Mode::Release);
+        assert_eq!(o.jobs, None);
+    }
+
+    #[test]
     fn keep_cache_needs_a_release_run() {
         assert!(parse(&["--keep-cache"]).unwrap().keep_cache);
         assert!(parse(&["--build", "--keep-cache"]).is_err());
     }
 
     #[test]
-    fn default_mode_is_release() {
-        let o = parse(&[]).unwrap();
-        assert_eq!(o.mode, Mode::Release);
-        assert_eq!(o.jobs, None);
+    fn dry_run_fits_every_mode_but_clean() {
+        assert!(parse(&["--sync", "--dry-run"]).unwrap().dry_run);
+        assert!(parse(&["--clean", "--dry-run"]).is_err());
     }
 
     #[test]

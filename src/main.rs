@@ -12,7 +12,7 @@ use craft_builder::github::{self, access, release, repos};
 use craft_builder::repo::{self, RepoItem, RepoKind};
 use craft_builder::report::{self, Failures, Log};
 use craft_builder::sync::Step;
-use craft_builder::{clean, token, tools};
+use craft_builder::{clean, lock, preview, token, tools};
 use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -60,6 +60,11 @@ async fn run() -> Result<ExitCode> {
     let opts = Options::parse();
     let mut cfg = Config::from_env(&opts)?;
     if opts.mode == Mode::Clean {
+        let _lock = cfg
+            .cache_root
+            .exists()
+            .then(|| lock::acquire(&cfg.cache_root))
+            .transpose()?;
         return Ok(if clean::run(&cfg, Trigger::Flag) {
             ExitCode::SUCCESS
         } else {
@@ -72,7 +77,14 @@ async fn run() -> Result<ExitCode> {
     let token = token::resolve()?;
     let gh = github::client(&token)?;
     let gh_user = access::check_access(&gh, &cfg.fork_owner).await?;
-    cfg.prepare_dirs()?;
+    let _lock = if opts.dry_run {
+        None
+    } else {
+        let lock = lock::acquire(&cfg.cache_root)?;
+        lock::remove_leftovers(&cfg.cache_root)?;
+        cfg.prepare_dirs()?;
+        Some(lock)
+    };
 
     let all_items = repos::read_repos(&gh, &cfg).await?;
     let libraries = of_kind(&all_items, RepoKind::Library);
@@ -86,7 +98,12 @@ async fn run() -> Result<ExitCode> {
     let items: Vec<RepoItem> = libraries.iter().chain(&apps).cloned().collect();
     repo::ensure_unique_names(&items)?;
     println!(
-        "Syncing {} repo(s) into {}",
+        "{} {} repo(s) into {}",
+        if opts.dry_run {
+            "Dry run: syncing"
+        } else {
+            "Syncing"
+        },
         items.len(),
         cfg.dest_dir.display()
     );
@@ -102,6 +119,9 @@ async fn run() -> Result<ExitCode> {
         token,
         gh_user,
     });
+    if opts.dry_run {
+        return Ok(preview::run(&ctx, &items).await);
+    }
     let mut failures = Failures::new();
 
     let mut cloned = step_phase(&ctx, Step::Clone, &libraries, &mut failures).await;
