@@ -19,6 +19,21 @@ query($owner: String!, $name: String!) {
   }
 }";
 
+/// Read here rather than by `Octocrab::graphql`, which drops the `type` of an error.
+#[derive(Deserialize)]
+struct Reply {
+    data: Option<RepoData>,
+    #[serde(default)]
+    errors: Vec<QueryError>,
+}
+
+#[derive(Deserialize)]
+struct QueryError {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    message: String,
+}
+
 #[derive(Deserialize)]
 struct RepoData {
     repository: Option<RepoNode>,
@@ -55,24 +70,23 @@ fn branch_name(branch: Option<BranchRef>) -> String {
 
 /// Classify a node; an unsafe name is an error.
 fn classify(node: RepoNode, kind: RepoKind) -> Result<RepoItem> {
-    let is_fork = node.is_fork && node.parent.is_some();
-    let (branch, parent) = match node.parent {
-        Some(parent) => (
-            if is_fork {
-                branch_name(parent.default_branch_ref)
+    let (is_fork, branch, parent) = match node.parent {
+        Some(parent) => {
+            let branch = if node.is_fork {
+                parent.default_branch_ref
             } else {
-                branch_name(node.default_branch_ref)
-            },
-            parent.name_with_owner,
-        ),
-        None => (branch_name(node.default_branch_ref), String::new()),
+                node.default_branch_ref
+            };
+            (node.is_fork, branch, parent.name_with_owner)
+        }
+        None => (false, node.default_branch_ref, String::new()),
     };
     let item = RepoItem {
         repo: node.name_with_owner,
         is_fork,
         archived: node.is_archived,
         permission: node.viewer_permission.unwrap_or_else(|| "NONE".into()),
-        branch,
+        branch: branch_name(branch),
         parent,
         kind,
     };
@@ -81,16 +95,28 @@ fn classify(node: RepoNode, kind: RepoKind) -> Result<RepoItem> {
 }
 
 async fn read_repo(gh: &Octocrab, org: &str, name: &str, kind: RepoKind) -> Result<RepoItem> {
-    let data: RepoData = gh
-        .graphql(&json!({
-            "query": REPO_QUERY,
-            "variables": { "owner": org, "name": name },
-        }))
+    let query = json!({
+        "query": REPO_QUERY,
+        "variables": { "owner": org, "name": name },
+    });
+    let reply: Reply = gh
+        .post("/graphql", Some(&query))
         .await
         .map_err(|err| anyhow!("cannot read repo {org}/{name}: {err}"))?;
-    match data.repository {
+    let repository = reply.data.and_then(|data| data.repository);
+    if let Some(QueryError { kind, message }) = reply.errors.first() {
+        match kind.as_deref() {
+            // A missing repo is this error beside a null `repository`.
+            Some("NOT_FOUND") if repository.is_none() => {}
+            Some("RATE_LIMITED") => bail!(
+                "cannot read repo {org}/{name}: GitHub's rate limit was hit; run again later ({message})"
+            ),
+            _ => bail!("cannot read repo {org}/{name}: {message}"),
+        }
+    }
+    match repository {
         Some(node) => classify(node, kind),
-        None => bail!("repo {org}/{name} not found."),
+        None => bail!("repo {org}/{name} not found or not readable with this token."),
     }
 }
 
@@ -249,11 +275,20 @@ mod tests {
 
     #[tokio::test]
     async fn missing_or_unreadable_repo_is_an_error() {
-        let missing = json!({ "data": { "repository": null } });
-        let denied = json!({ "data": null, "errors": [{ "message": "no access" }] });
+        let failed = |data: Value, kind: &str, message: &str| {
+            let error = json!({ "type": kind, "path": ["repository"], "message": message });
+            json!({ "data": data, "errors": [error] })
+        };
+        let unresolved = "Could not resolve to a Repository with the name 'Me/lib'.";
+        let missing = failed(json!({ "repository": null }), "NOT_FOUND", unresolved);
+        let limited = failed(Value::Null, "RATE_LIMITED", "API rate limit exceeded");
+        let denied = failed(Value::Null, "FORBIDDEN", "no access");
+        let not_found = "repo Me/lib not found or not readable with this token.";
+        let rate_limit = "cannot read repo Me/lib: GitHub's rate limit was hit";
         for (reply, expected) in [
-            (missing, "repo Me/lib not found."),
-            (denied, "cannot read repo Me/lib: "),
+            (missing, not_found),
+            (limited, rate_limit),
+            (denied, "cannot read repo Me/lib: no access"),
         ] {
             let gh = FakeGitHub::start(&[(GRAPHQL, 200, reply)]);
             let err = read_repos(&gh.client, &listed()).await.unwrap_err();

@@ -1,6 +1,6 @@
 //! Token, org and fork permission checks.
 
-use crate::repo::RepoItem;
+use crate::repo::{RepoItem, RepoKind};
 use anyhow::{Result, anyhow, bail};
 use octocrab::{FromResponse, Octocrab};
 use serde_json::Value;
@@ -95,7 +95,8 @@ pub async fn check_access(gh: &Octocrab, fork_owner: &str) -> Result<String> {
     Ok(login.to_owned())
 }
 
-/// Forks in `items` must be writable by `gh_user`; non-forks are not checked. With `release`, warns about forks not owned by `fork_owner`.
+/// Forks in `items` must be writable by `gh_user`, and with `release` so must every app of `fork_owner`.
+/// With `release`, also warns about forks not owned by `fork_owner`.
 pub fn check_fork_write_access(
     items: &[RepoItem],
     gh_user: &str,
@@ -103,20 +104,22 @@ pub fn check_fork_write_access(
     release: bool,
 ) -> Result<()> {
     let mut lacking = Vec::new();
-    for item in items.iter().filter(|i| i.is_fork) {
-        if release && !item.is_owned_by(fork_owner) {
+    for item in items {
+        let owned = item.is_owned_by(fork_owner);
+        if release && item.is_fork && !owned {
             eprintln!(
                 "WARNING: fork {} is not owned by {fork_owner}; it will be synced but not released.",
                 item.repo
             );
         }
-        if !item.can_write() {
+        let released = release && owned && item.kind == RepoKind::App;
+        if (item.is_fork || released) && !item.can_write() {
             lacking.push(format!("\n  - {} ({})", item.repo, item.permission));
         }
     }
     if !lacking.is_empty() {
         bail!(
-            "{gh_user} lacks write access to these forks (permission in brackets):{}\nGrant {gh_user} write access to them (or move them into {fork_owner}), or drop them from the config.",
+            "{gh_user} lacks write access to these repos (permission in brackets):{}\nGrant {gh_user} write access to them (or move them into {fork_owner}), or drop them from the config.",
             lacking.concat()
         );
     }
@@ -126,7 +129,6 @@ pub fn check_fork_write_access(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repo::RepoKind;
     use crate::testing::{FakeGitHub, Reply};
     use serde_json::json;
 
@@ -154,9 +156,26 @@ mod tests {
             .to_string();
         assert_eq!(
             err,
-            "me lacks write access to these forks (permission in brackets):\n  - O/b (READ)\n  - O/c (NONE)\nGrant me write access to them (or move them into O), or drop them from the config."
+            "me lacks write access to these repos (permission in brackets):\n  - O/b (READ)\n  - O/c (NONE)\nGrant me write access to them (or move them into O), or drop them from the config."
         );
         assert!(check_fork_write_access(&items[..1], "me", "O", true).is_ok());
+    }
+
+    #[test]
+    fn released_apps_need_write_access_even_if_not_forks() {
+        let mut app = fork("O/app", "READ");
+        app.is_fork = false;
+        let mut library = app.clone();
+        library.kind = RepoKind::Library;
+        let mut foreign = app.clone();
+        foreign.repo = "Else/app".into();
+        let check = |item: &RepoItem, release| {
+            check_fork_write_access(std::slice::from_ref(item), "me", "O", release)
+        };
+        assert!(check(&app, true).is_err());
+        assert!(check(&app, false).is_ok());
+        assert!(check(&library, true).is_ok());
+        assert!(check(&foreign, true).is_ok());
     }
 
     #[test]

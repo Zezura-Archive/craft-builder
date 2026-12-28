@@ -71,7 +71,7 @@ Before syncing (not for `--clean`), the tool checks the following and exits with
 
 - The token has the `repo`, `workflow` and `read:org` scopes. Skipped, with a warning, for fine-grained or app tokens.
 - You are the `fork_owner` user or an active member of the `fork_owner` org. If the org restricts OAuth app access, approve the app under the org's Settings, Third-party access.
-- You have write access to every fork in the config. With `--release`, a warning lists forks not owned by `fork_owner`: they are synced but not released.
+- You have write access to every fork to be synced and every app to be released: all libraries, and the apps selected with `--only`. With `--release`, a warning lists forks not owned by `fork_owner`: they are synced but not released.
 
 Most scope problems are fixed with:
 
