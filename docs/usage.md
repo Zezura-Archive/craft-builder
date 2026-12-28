@@ -49,7 +49,7 @@ Each phase runs across all repos before the next starts. Libraries are cloned an
 
 5. **Cleanup** of the default build caches: see [Cleanup](#cleanup).
 
-A fork that has diverged from upstream, an archived fork, a clone that isn't on the default branch, or a local clone with diverged commits is reported as failed, not overwritten (`--force` overrides the divergence cases). An existing clone whose `origin` isn't the configured repo is also a failure. Failures are listed at the end and the exit code is 1.
+A fork that has diverged from upstream, an archived fork, a clone that isn't on the default branch, or a local clone with diverged commits is reported as failed, not overwritten (`--force` overrides the divergence cases). An existing clone whose `origin` isn't the configured repo is also a failure. A local tag that differs from `origin`'s is kept, with a warning, unless `--force` is given; `-forked` release tags always follow `origin`. Failures are listed at the end and the exit code is 1.
 
 ## Cleanup
 

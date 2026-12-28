@@ -6,6 +6,7 @@ use crate::github::fork::sync_fork;
 use crate::repo::RepoItem;
 use crate::report::Log;
 use anyhow::{Context, Result, ensure};
+use std::io::ErrorKind;
 use std::path::Path;
 use tokio::task::block_in_place;
 
@@ -34,16 +35,10 @@ impl Step {
 
 /// Clones the repo if missing; on failure returns the failure entry, e.g. `owner/name (clone)`, after logging details.
 pub fn clone_repo(ctx: &Ctx, item: &RepoItem, log: &mut Log) -> Result<(), String> {
-    let (repo, branch) = (&item.repo, &item.branch);
+    let repo = &item.repo;
     let dest = item.dest(&ctx.cfg.dest_dir);
 
-    if branch.is_empty() {
-        log.err(format!(
-            "WARNING: {repo} has no default branch (empty repo?); skipping."
-        ));
-        return Err(format!("{repo} (no default branch)"));
-    }
-
+    check_has_branch(item, log)?;
     if !dest.exists() {
         log.out(format!("Cloning into {}...", dest.display()));
         if let Err(err) = block_in_place(|| clone_atomically(item, &dest, &ctx.token, log)) {
@@ -51,15 +46,20 @@ pub fn clone_repo(ctx: &Ctx, item: &RepoItem, log: &mut Log) -> Result<(), Strin
             log.err(format!("WARNING: failed to clone {repo}"));
             return Err(format!("{repo} (clone)"));
         }
-    } else if !dest.join(".git").is_dir() {
-        log.err(format!(
-            "WARNING: {} exists but is not a git repository; skipping.",
-            dest.display()
-        ));
-        return Err(format!("{repo} (not a git repo: {})", dest.display()));
     } else {
-        check_origin(item, &dest, log)?;
+        check_clone(item, &dest, log)?;
         log.out(format!("Already cloned: {}", dest.display()));
+    }
+    Ok(())
+}
+
+pub fn check_has_branch(item: &RepoItem, log: &mut Log) -> Result<(), String> {
+    let repo = &item.repo;
+    if item.branch.is_empty() {
+        log.err(format!(
+            "WARNING: {repo} has no default branch (empty repo?); skipping."
+        ));
+        return Err(format!("{repo} (no default branch)"));
     }
     Ok(())
 }
@@ -74,16 +74,23 @@ fn clone_atomically(item: &RepoItem, dest: &Path, token: &str, log: &mut Log) ->
     let partial = dest.with_file_name(name);
     remove_stale_partial(&partial)?;
     if let Err(err) = git::clone_repo(item, &partial, token) {
-        if let Err(cleanup) = std::fs::remove_dir_all(&partial) {
-            log.err(format!(
-                "WARNING: failed to remove {}: {cleanup}",
-                partial.display()
-            ));
-        }
+        remove_failed_clone(&partial, log);
         return Err(err);
     }
     std::fs::rename(&partial, dest)
         .with_context(|| format!("failed to move {} into place", partial.display()))
+}
+
+/// libgit2 may have removed the directory itself.
+fn remove_failed_clone(partial: &Path, log: &mut Log) {
+    if let Err(err) = std::fs::remove_dir_all(partial)
+        && err.kind() != ErrorKind::NotFound
+    {
+        log.err(format!(
+            "WARNING: failed to remove {}: {err}",
+            partial.display()
+        ));
+    }
 }
 
 /// Removes what a failed earlier run left at `partial`; anything that isn't a partial clone is not ours to delete.
@@ -101,11 +108,53 @@ fn remove_stale_partial(partial: &Path) -> Result<()> {
 }
 
 /// An existing clone must have `item.repo` as origin; syncing (especially `--force`) would otherwise rewrite someone else's repo.
-fn check_origin(item: &RepoItem, dest: &Path, log: &mut Log) -> Result<(), String> {
+pub fn check_clone(item: &RepoItem, dest: &Path, log: &mut Log) -> Result<(), String> {
+    if !dest.join(".git").is_dir() {
+        log.err(format!(
+            "WARNING: {} exists but is not a git repository; skipping.",
+            dest.display()
+        ));
+        return Err(format!(
+            "{} (not a git repo: {})",
+            item.repo,
+            dest.display()
+        ));
+    }
     git::ensure_origin(dest, &item.repo).map_err(|err| {
         log.err(format!("Error: {err:#}"));
         format!("{} (unexpected origin)", item.repo)
     })
+}
+
+/// An archived fork can't be synced.
+pub fn check_not_archived(item: &RepoItem, log: &mut Log) -> Result<(), String> {
+    let (repo, parent) = (&item.repo, &item.parent);
+    if item.is_fork && item.archived {
+        log.err(format!(
+            "WARNING: {repo} is archived (read-only) on GitHub; cannot sync it from {parent}."
+        ));
+        return Err(format!("{repo} (archived on GitHub)"));
+    }
+    Ok(())
+}
+
+/// Only a clone on the default branch can be synced.
+pub fn check_branch(item: &RepoItem, dest: &Path, log: &mut Log) -> Result<(), String> {
+    let (repo, branch) = (&item.repo, &item.branch);
+    let current = match git::head_branch(dest) {
+        Ok(Some(head)) if head == *branch => return Ok(()),
+        Ok(Some(head)) => head,
+        Ok(None) => "a detached HEAD".into(),
+        Err(err) => {
+            log.err(format!("Error: {err:#}"));
+            return Err(format!("{repo} (local update)"));
+        }
+    };
+    log.err(format!(
+        "WARNING: {} is on {current}, not {branch}; not syncing it. Check out {branch} and run again.",
+        dest.display()
+    ));
+    Err(format!("{repo} (working tree not on {branch})"))
 }
 
 /// Syncs the fork on GitHub, then fast-forwards the local clone; failures as for [`clone_repo`].
@@ -113,14 +162,12 @@ pub async fn sync_repo(ctx: &Ctx, item: &RepoItem, log: &mut Log) -> Result<(), 
     let (repo, branch) = (&item.repo, &item.branch);
     let dest = item.dest(&ctx.cfg.dest_dir);
 
+    let parent = &item.parent;
+    check_not_archived(item, log)?;
+    // Before the GitHub sync, so a clone that can't follow leaves every ref alone.
+    check_branch(item, &dest, log)?;
+
     if item.is_fork {
-        let parent = &item.parent;
-        if item.archived {
-            log.err(format!(
-                "WARNING: {repo} is archived (read-only) on GitHub; cannot sync it from {parent}."
-            ));
-            return Err(format!("{repo} (archived on GitHub)"));
-        }
         log.out(format!(
             "Syncing {repo}:{branch} from {parent}:{branch} on GitHub..."
         ));
@@ -133,14 +180,22 @@ pub async fn sync_repo(ctx: &Ctx, item: &RepoItem, log: &mut Log) -> Result<(), 
         }
     }
 
-    if let Err(err) = block_in_place(|| git::update_local(&dest, branch, ctx.cfg.force, &ctx.token))
-    {
-        log.err(format!("Error: {err:#}"));
-        log.err(format!(
-            "WARNING: failed to update local {branch} in {}",
-            dest.display()
-        ));
-        return Err(format!("{repo} (local update)"));
+    match block_in_place(|| git::update_local(&dest, branch, ctx.cfg.force, &ctx.token)) {
+        Ok(kept_tags) => {
+            for tag in kept_tags {
+                log.err(format!(
+                    "WARNING: kept local tag {tag}, which differs from origin's; --force overwrites it."
+                ));
+            }
+        }
+        Err(err) => {
+            log.err(format!("Error: {err:#}"));
+            log.err(format!(
+                "WARNING: failed to update local {branch} in {}",
+                dest.display()
+            ));
+            return Err(format!("{repo} (local update)"));
+        }
     }
     log.out(format!("Up to date: {} ({branch})", dest.display()));
     Ok(())
@@ -250,6 +305,44 @@ mod tests {
         ctx.cfg.force = true;
         assert_eq!(sync(&ctx, &item).await, Ok(()));
         assert_eq!(git::rev_parse(&clone, "HEAD").unwrap(), sha);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clone_off_the_default_branch_fails_even_with_force() {
+        let root = TempDir::new();
+        let gh = FakeGitHub::start(&[]);
+        let (mut ctx, origin, clone) = cloned(&root, &gh);
+        testing::commit(&origin, "b", "two");
+        let cases: [(&[&str], bool, &str); 2] = [
+            (&["checkout", "-q", "-b", "mine"], false, "mine"),
+            (&["checkout", "-q", "--detach"], true, "a detached HEAD"),
+        ];
+        for (checkout, force, current) in cases {
+            testing::git(&clone, checkout);
+            ctx.cfg.force = force;
+            let refs = testing::git(&clone, &["show-ref"]);
+            let mut log = Log::buffered();
+            let result = sync_repo(&ctx, &testing::fork("r"), &mut log).await;
+            assert_eq!(result, Err("O/r (working tree not on main)".into()));
+            assert_eq!(testing::git(&clone, &["show-ref"]), refs);
+            let log = log.into_buffer();
+            assert!(log.contains(&format!("is on {current}, not main")), "{log}");
+        }
+        assert!(gh.requests().is_empty());
+    }
+
+    #[test]
+    fn only_a_real_cleanup_failure_is_reported() {
+        let root = TempDir::new();
+        let file = root.join("file");
+        std::fs::write(&file, "").unwrap();
+        let warning = |partial: &Path| {
+            let mut log = Log::buffered();
+            remove_failed_clone(partial, &mut log);
+            log.into_buffer()
+        };
+        assert_eq!(warning(&root.join("missing")), "");
+        assert!(warning(&file).contains("failed to remove"));
     }
 
     #[tokio::test]
