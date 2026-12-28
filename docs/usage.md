@@ -6,11 +6,11 @@ The options are in `craft-builder --help` (or `nix run . -- --help`). `nix run` 
 
 `$XDG_CONFIG_HOME/craft-builder/config.toml`, else `~/.config/craft-builder/config.toml`, or the file given with `--config`. [config.example.toml](../config.example.toml) shows every key.
 
-It must list at least one app or library; every other key is optional. `apps` and `libraries` are bare repo names in `fork_owner`, and a name may appear only once across both. A leading `~` means your home directory. Unknown keys are an error. Defaults: `fork_owner` is `Zezura-Archive`, `clone_dir` is `~/repos/craft-apps`, `build_dir` is `~/builds/craft-apps`.
+It must list at least one app or library; every other key is optional. `apps` and `libraries` are bare repo names in `fork_owner`, and a name may appear only once across both. Directories are absolute paths or start with `~/`, your home directory. Unknown keys are an error. Defaults: `fork_owner` is `Zezura-Archive`, `clone_dir` is `~/repos/craft-apps`, `build_dir` is `~/builds/craft-apps`.
 
 ## Environment variables
 
-Empty values count as unset, except where noted. A value that isn't valid UTF-8 is an error.
+Empty values count as unset, except where noted. A value that isn't valid UTF-8 is an error, except for `HOME`.
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ Empty values count as unset, except where noted. A value that isn't valid UTF-8 
 | `RUSTC_WRAPPER` | `sccache` | Compiler wrapper. Set it empty for none. |
 | `SCCACHE_CACHE_SIZE` | `30G` | sccache's cache size limit. |
 | `SCCACHE_DIR` | `~/.cache/craft-forks/sccache` | sccache cache, kept apart from sccache's global one. craft-builder's sccache runs as its own server on port 4227, so a server you run on the default port 4226 is never used or stopped. See [Cleanup](#cleanup). |
-| `CRAFT_FONTS_CACHE` | `~/.cache/craft-forks/craft-fonts` | craft-fonts checkout used by font-embedding builds; a worktree of the synced `craft-fonts` clone, never that clone itself. |
+| `CRAFT_FONTS_CACHE` | `~/.cache/craft-forks/craft-fonts` | craft-fonts checkout used by font-embedding builds; a worktree of the synced `craft-fonts` clone, never that clone itself. Must be an absolute path. |
 | `XDG_CONFIG_HOME` | `~/.config` | Where the default [config file](#config-file) is looked for. |
 | `HOME` | none | Required. |
 

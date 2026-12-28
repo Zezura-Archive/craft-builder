@@ -2,10 +2,11 @@
 
 use crate::cli::{Mode, Options};
 use crate::repo::validate_segment;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::io::ErrorKind::NotFound;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -67,7 +68,7 @@ impl FileConfig {
                     .filter(|v| !v.is_empty())
                     .map_or_else(|| home.join(".config"), PathBuf::from);
                 let path = base.join("craft-builder/config.toml");
-                if !path.exists() {
+                if path.symlink_metadata().is_err_and(|e| e.kind() == NotFound) {
                     return Ok(Self::default());
                 }
                 path
@@ -77,13 +78,21 @@ impl FileConfig {
             .map_err(|e| anyhow!("cannot read config file {}: {e}", path.display()))?;
         let file: Self = toml::from_str(&text)
             .map_err(|e| anyhow!("invalid config file {}: {e}", path.display()))?;
-        let expand = |dir: Option<PathBuf>| dir.map(|d| expand_tilde(&d, home));
+        let expand = |key: &str, dir: Option<PathBuf>| {
+            let dir = dir.map(|d| expand_tilde(&d, home));
+            ensure!(
+                dir.as_ref().is_none_or(|d| d.is_absolute()),
+                "invalid config file {}: {key} must be an absolute path or start with ~/",
+                path.display()
+            );
+            Ok(dir)
+        };
         file.validate_names()
             .map_err(|e| anyhow!("invalid config file {}: {e}", path.display()))?;
         Ok(Self {
-            build_dir: expand(file.build_dir),
-            clone_dir: expand(file.clone_dir),
-            path: Some(path),
+            build_dir: expand("build_dir", file.build_dir)?,
+            clone_dir: expand("clone_dir", file.clone_dir)?,
+            path: Some(path.clone()),
             ..file
         })
     }
@@ -119,7 +128,12 @@ impl Config {
         ensure_utf8_env(|k| std::env::var_os(k))?;
         let get = |k: &str| std::env::var(k).ok();
         let file = FileConfig::load(opts.config.as_deref(), &home, get)?;
-        Ok(Self::from_lookup(opts, &file, &home, get))
+        let cfg = Self::from_lookup(opts, &file, &home, get);
+        ensure!(
+            cfg.craft_fonts_cache.is_absolute(),
+            "CRAFT_FONTS_CACHE must be an absolute path."
+        );
+        Ok(cfg)
     }
 
     /// Precedence: command line, config file, default; settings without a config key come from the environment.
@@ -264,6 +278,7 @@ fn writable_dir(dir: &Path, what: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TempDir;
     use std::collections::HashMap;
 
     fn config(env: &[(&str, &str)]) -> Config {
@@ -285,6 +300,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn config_file_dirs_must_be_absolute() {
+        let err = load_text("relative", "build_dir = \"builds\"\n").unwrap_err();
+        assert!(err.to_string().contains("build_dir must be"), "{err}");
+        assert!(load_text("other-home", "clone_dir = \"~other/x\"\n").is_err());
+    }
+
+    #[test]
+    fn broken_default_config_link_is_an_error() {
+        let tmp = TempDir::new();
+        let dir = tmp.join(".config/craft-builder");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(FileConfig::load(None, &tmp, |_| None).is_ok());
+        std::os::unix::fs::symlink("missing", dir.join("config.toml")).unwrap();
+        assert!(FileConfig::load(None, &tmp, |_| None).is_err());
     }
 
     #[test]
