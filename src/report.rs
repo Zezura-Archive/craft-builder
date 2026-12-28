@@ -6,7 +6,7 @@ use std::fmt::Display;
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitCode, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -15,6 +15,9 @@ use tokio::signal::unix::{SignalKind, signal};
 
 /// How long a cargo step may run before it is killed.
 pub const CARGO_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// How long a quick control command, such as sccache's `--stop-server`, may take.
+pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Child output kept per buffered step; the oldest output is dropped first.
 const MAX_CHILD_OUTPUT: usize = 4 << 20;
@@ -87,9 +90,6 @@ impl Log {
 
     fn run_until(&mut self, cmd: &mut Command, limit: Option<Duration>) -> io::Result<ExitStatus> {
         cmd.stdin(Stdio::null());
-        if limit.is_some() {
-            cmd.process_group(0);
-        }
         let pipe = match self.0 {
             Sink::Live => None,
             Sink::Buffered(_) => {
@@ -98,7 +98,10 @@ impl Log {
                 Some(reader)
             }
         };
-        let spawned = cmd.spawn();
+        let spawned = match limit {
+            Some(_) => spawn_group_leader(cmd),
+            None => cmd.spawn(),
+        };
         if pipe.is_some() {
             // `cmd` still owns the write end, which would keep the pipe open past the child's exit.
             cmd.stdout(Stdio::null()).stderr(Stdio::null());
@@ -152,11 +155,30 @@ pub fn wait(child: &mut Child, limit: Duration) -> io::Result<ExitStatus> {
     }
 }
 
-/// Waits for `child`, which leads its own process group, then kills what is left of the group:
+/// The output of a command that prints less than a pipe holds (64 KiB); fails with `TimedOut` after `limit`.
+pub fn output_with_timeout(cmd: &mut Command, limit: Duration) -> io::Result<Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    wait(&mut child, limit)?;
+    child.wait_with_output()
+}
+
+/// Starts `cmd` in its own process group and records the group. The lock is held throughout, so
+/// [`exit_killing_builds`] can't miss a child that has only just started.
+fn spawn_group_leader(cmd: &mut Command) -> io::Result<Child> {
+    let mut live = LIVE_GROUPS.lock().unwrap();
+    let child = cmd.process_group(0).spawn()?;
+    live.push(child.id());
+    Ok(child)
+}
+
+/// Waits for `child` from [`spawn_group_leader`], then kills what is left of the group:
 /// build scripts and daemons a finished build leaves behind must not keep running or hold its output open.
 fn wait_in_group(child: &mut Child, limit: Duration) -> io::Result<ExitStatus> {
     let pgid = child.id();
-    LIVE_GROUPS.lock().unwrap().push(pgid);
     let status = wait(child, limit);
     kill_group(pgid);
     LIVE_GROUPS.lock().unwrap().retain(|&live| live != pgid);
@@ -169,25 +191,44 @@ fn kill_group(pgid: u32) {
     unsafe { libc::killpg(pgid as libc::pid_t, libc::SIGKILL) };
 }
 
-/// On SIGINT or SIGTERM kills every running timed child's process group, then exits with the shell's
+/// On SIGINT, SIGTERM, SIGQUIT or SIGHUP kills every running timed child's process group, then exits with the shell's
 /// `128 + signal` status. Those children are not in the terminal's foreground group, so Ctrl-C
-/// doesn't reach them. Call inside the tokio runtime.
+/// doesn't reach them. SIGHUP stays ignored under `nohup`. Call inside the tokio runtime.
 pub fn exit_on_signal() -> io::Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    let mut quit = signal(SignalKind::quit())?;
+    let mut hangup = if is_ignored(libc::SIGHUP) {
+        None
+    } else {
+        Some(signal(SignalKind::hangup())?)
+    };
     tokio::spawn(async move {
         let code = tokio::select! {
             _ = interrupt.recv() => 130,
             _ = terminate.recv() => 143,
+            _ = quit.recv() => 131,
+            Some(_) = async { hangup.as_mut()?.recv().await } => 129,
         };
         exit_killing_builds(code);
     });
     Ok(())
 }
 
+fn is_ignored(signal: libc::c_int) -> bool {
+    // SAFETY: a null new action only queries, writing the current one to `current`.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
+    }
+}
+
 /// Kills every running timed child's process group, then exits the process with `code`.
 pub fn exit_killing_builds(code: i32) -> ! {
-    for &pgid in LIVE_GROUPS.lock().unwrap().iter() {
+    // Held until the process is gone, so no further child can start.
+    let live = LIVE_GROUPS.lock().unwrap();
+    for &pgid in live.iter() {
         kill_group(pgid);
     }
     std::process::exit(code)
@@ -285,7 +326,13 @@ pub fn sccache_stats(cfg: &Config) {
         let _ = writeln!(io::stdout().lock());
         let mut cmd = Command::new(&cfg.rustc_wrapper);
         gitenv::apply_sccache(&mut cmd, cfg);
-        let _ = cmd.arg("--show-stats").status();
+        let result = cmd
+            .arg("--show-stats")
+            .spawn()
+            .and_then(|mut child| wait(&mut child, CONTROL_TIMEOUT));
+        if let Err(err) = result {
+            eprintln!("WARNING: can't show the sccache statistics: {err}");
+        }
     }
 }
 
@@ -365,6 +412,15 @@ mod tests {
         tail.push(b"abcdefghij");
         tail.push(b"kl");
         assert_eq!(tail.take_text(), "[earlier output dropped]\nijkl");
+    }
+
+    #[test]
+    fn output_with_timeout_returns_output_or_kills() {
+        let limit = Duration::from_millis(200);
+        let out = output_with_timeout(Command::new("sh").args(["-c", "echo hi"]), limit * 50);
+        assert_eq!(out.unwrap().stdout, b"hi\n");
+        let err = output_with_timeout(Command::new("sleep").arg("30"), limit).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
