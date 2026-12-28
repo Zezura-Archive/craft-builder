@@ -55,7 +55,7 @@ struct Raw {
     /// yourself is removed only if it holds a valid CACHEDIR.TAG; a symlink is never removed.
     #[arg(long, overrides_with = "clean", conflicts_with_all = ["sync", "build", "release"])]
     clean: bool,
-    /// Hard-reset instead of fast-forward only, on GitHub and locally; discards fork commits upstream lacks and local changes in existing clones.
+    /// Hard-reset instead of fast-forward only, on GitHub and locally; discards the commits of a diverged fork that upstream lacks, and local commits and changes in existing clones.
     #[arg(short, long)]
     force: bool,
     /// Only process these apps; repeatable and comma-separated. Matches name, owner/name, or a fork's

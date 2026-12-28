@@ -38,12 +38,16 @@ fn api_error(err: &octocrab::Error) -> Option<(u16, &str)> {
     }
 }
 
+pub fn diverged_error(branch: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "can't sync because there are diverging changes; you can use `--force` to overwrite the {branch} branch"
+    )
+}
+
 /// Explain a failed ref update (message of `gh repo sync`).
 fn ref_update_error(message: &str, repo: &str, branch: &str) -> anyhow::Error {
     if message.contains("Update is not a fast forward") {
-        anyhow::anyhow!(
-            "can't sync because there are diverging changes; you can use `--force` to overwrite the {branch} branch"
-        )
+        diverged_error(branch)
     } else if message.contains("Reference does not exist") {
         anyhow::anyhow!("{branch} branch does not exist on {repo} repository")
     } else {
@@ -51,10 +55,41 @@ fn ref_update_error(message: &str, repo: &str, branch: &str) -> anyhow::Error {
     }
 }
 
+/// How the fork's branch compares with its parent's: `identical`, `ahead`, `behind`, or `diverged`
+/// when each has commits the other lacks.
+pub async fn compare_with_parent(gh: &Octocrab, item: &RepoItem) -> Result<String> {
+    let (fork, parent, branch) = (&item.repo, &item.parent, &item.branch);
+    let upstream = parent.split_once('/').map_or("", |(owner, _)| owner);
+    let route = format!(
+        "/repos/{fork}/compare/{upstream}:{branch}...{}:{branch}",
+        item.owner()
+    );
+    match gh.get::<Value, _, ()>(route, None).await {
+        Ok(comparison) => comparison["status"]
+            .as_str()
+            .map(str::to_owned)
+            .with_context(|| format!("no status comparing {fork} with {parent}")),
+        Err(err) => match api_error(&err) {
+            // Unrelated histories, as after the parent rewrote its branch.
+            Some((404, message)) if message.starts_with("No common ancestor") => {
+                Ok("diverged".into())
+            }
+            _ => Err(err).with_context(|| format!("failed to compare {fork} with {parent}")),
+        },
+    }
+}
+
 /// Update the fork's default branch from its parent, like `gh repo sync --branch B [--force]`.
 /// Precondition: `item.is_fork` and a non-empty `item.branch`.
 pub async fn sync_fork(gh: &Octocrab, item: &RepoItem, force: bool) -> Result<()> {
-    let (fork, parent, branch) = (&item.repo, &item.parent, &item.branch);
+    let (fork, branch) = (&item.repo, &item.branch);
+    // Checked first: `merge-upstream` can add a merge commit to a diverged fork instead of refusing.
+    if compare_with_parent(gh, item).await? == "diverged" {
+        if !force {
+            return Err(diverged_error(branch));
+        }
+        return update_ref(gh, item, force).await;
+    }
     let err = match gh
         .repos(item.owner(), item.name())
         .merge_upstream(branch)
@@ -70,10 +105,14 @@ pub async fn sync_fork(gh: &Octocrab, item: &RepoItem, force: bool) -> Result<()
         MergeFailure::MissingWorkflowScope => bail!(
             "couldn't sync {fork}: the token lacks the `workflow` scope; run `gh auth refresh -h github.com -s workflow`"
         ),
-        MergeFailure::Other => return Err(err.into()),
-        MergeFailure::UpdateRef => {}
+        MergeFailure::Other => Err(err.into()),
+        MergeFailure::UpdateRef => update_ref(gh, item, force).await,
     }
+}
 
+/// Points the fork's branch at the head of the parent's.
+async fn update_ref(gh: &Octocrab, item: &RepoItem, force: bool) -> Result<()> {
+    let (fork, parent, branch) = (&item.repo, &item.parent, &item.branch);
     let head: Value = gh
         .get(
             format!("/repos/{parent}/git/ref/heads/{branch}"),
@@ -147,6 +186,7 @@ mod tests {
         assert_eq!(e("Bad credentials"), "Bad credentials");
     }
 
+    const COMPARE: &str = "GET /repos/O/r/compare/Up:main...O:main";
     const MERGE: &str = "POST /repos/O/r/merge-upstream";
     const PARENT_HEAD: &str = "GET /repos/Up/r/git/ref/heads/main";
     const UPDATE: &str = "PATCH /repos/O/r/git/refs/heads/main";
@@ -191,6 +231,48 @@ mod tests {
         ]);
         let err = sync(&gh, false).await.unwrap_err();
         assert!(err.contains("diverging changes"), "{err}");
+    }
+
+    fn compared(status: &str) -> testing::Reply<'static> {
+        (COMPARE, 200, json!({ "status": status }))
+    }
+
+    #[tokio::test]
+    async fn diverged_fork_is_never_merged() {
+        let gh = FakeGitHub::start(&[compared("diverged")]);
+        let err = sync(&gh, false).await.unwrap_err();
+        assert!(err.contains("diverging changes"), "{err}");
+        assert_eq!(gh.requests(), [COMPARE]);
+
+        let unrelated = failure("No common ancestor between Up:main and O:main.");
+        for comparison in [compared("diverged"), (COMPARE, 404, unrelated)] {
+            let gh = FakeGitHub::start(&[
+                comparison,
+                (PARENT_HEAD, 200, json!({ "object": { "sha": "abc" } })),
+                (UPDATE, 200, json!({})),
+            ]);
+            assert_eq!(sync(&gh, true).await, Ok(()));
+            let body = json!({ "sha": "abc", "force": true });
+            assert_eq!(gh.requests()[2], format!("{UPDATE} {body}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn fork_that_is_only_ahead_is_left_to_the_merge() {
+        let gh = FakeGitHub::start(&[
+            compared("ahead"),
+            (MERGE, 200, json!({ "merge_type": "none" })),
+        ]);
+        assert_eq!(sync(&gh, true).await, Ok(()));
+        assert_eq!(gh.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_comparison_changes_nothing() {
+        let gh = FakeGitHub::start(&[(COMPARE, 404, failure("Not Found"))]);
+        let err = sync(&gh, true).await.unwrap_err();
+        assert!(err.contains("failed to compare O/r with Up/r"), "{err}");
+        assert_eq!(gh.requests(), [COMPARE]);
     }
 
     #[tokio::test]
